@@ -1,0 +1,192 @@
+/* SPDX-License-Identifier: MIT — Copyright (c) 2026 Hector Maldonado */
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const vm = require('node:vm');
+
+const messages = [];
+const context = {outlet: (...args) => messages.push(args), console};
+vm.createContext(context);
+vm.runInContext(fs.readFileSync(path.join(__dirname, '../src/vinyl-tempo-follow.js'), 'utf8'), context);
+
+function oscillator(frequency, time, phase = 0) {
+  return Math.sin(2 * Math.PI * frequency * time + phase);
+}
+
+// A streaming electronic-music fixture, with frequency-swept kick, alternating
+// bass pitches, offbeat hats, snare/clap, stereo pads, vinyl rumble and crackle.
+// A variable BPM curve simulates nudging the pitch fader on a turntable.
+function render({duration, rate, tempo, callbacks, style = 'four', gain = 1, missing = false, secondary = null}) {
+  const block = 2048;
+  let tick = 0, lastBeat = -1, lastHalf = -1, lastQuarter = -1;
+  let kickTime = -2, halfTime = -2, hatTime = -2, snareTime = -2;
+  let beatNumber = 0, rng = 384719;
+  let secondaryBeat = 0, secondaryLast = -1, secondaryKickTime = -2;
+  const frames = Math.round(duration * rate);
+  for (let begin = 0; begin < frames; begin += block) {
+    const count = Math.min(block, frames - begin);
+    const left = new Float32Array(count), right = new Float32Array(count);
+    for (let i = 0; i < count; i++) {
+      const sample = begin + i, t = sample / rate;
+      tick += (typeof tempo === 'function' ? tempo(t) : tempo) / (60 * rate);
+      const beat = Math.floor(tick), half = Math.floor(tick * 2), quarter = Math.floor(tick * 4);
+      if (beat !== lastBeat) {
+        beatNumber = beat;
+        if ((!missing || beat % 9 !== 5) && (style !== 'breaks' || beat % 4 === 0 || beat % 4 === 2)) kickTime = t;
+        if (beat % 2 === 1) snareTime = t;
+        lastBeat = beat;
+      }
+      if (half !== lastHalf) { halfTime = t; lastHalf = half; }
+      if (quarter !== lastQuarter) { hatTime = t; lastQuarter = quarter; }
+      rng = (rng * 1664525 + 1013904223) >>> 0;
+      const noise = rng / 4294967296 - 0.5;
+      const k = t - kickTime, h = t - hatTime, s = t - snareTime;
+      const kPhase = 53 * k + (102 / 36) * (1 - Math.exp(-36 * k));
+      const kick = k < 0.35 ? 0.65 * Math.exp(-k * 18) * Math.sin(2 * Math.PI * kPhase) : 0;
+      const kickClick = k < 0.017 ? 0.12 * noise * Math.exp(-k * 200) : 0;
+      const halfAge = t - halfTime;
+      const bassFreq = [65.41, 65.41, 77.78, 58.27][Math.floor(beatNumber / 4) % 4];
+      const bass = 0.23 * oscillator(bassFreq, t) * (1 - Math.exp(-halfAge * 70)) * Math.exp(-halfAge * 5.5) * (half % 2 ? 1 : 0.12);
+      const hats = h < 0.05 ? (quarter % 2 ? 0.08 : 0.19) * noise * Math.exp(-h * 75) : 0;
+      const snare = s < 0.12 ? 0.22 * noise * Math.exp(-s * 45) + 0.08 * oscillator(190, t) * Math.exp(-s * 40) : 0;
+      const pad = 0.06 * oscillator(196, t) + 0.045 * oscillator(293.66, t) + 0.03 * oscillator(391.99, t);
+      const rumble = 0.018 * oscillator(13, t) + 0.01 * noise;
+      const crackle = rng % 2713 === 0 ? 0.10 * Math.sign(noise) : 0;
+      let overlay = 0;
+      if (secondary) {
+        secondaryBeat += secondary.bpm / (60 * rate);
+        if (Math.floor(secondaryBeat) !== secondaryLast) { secondaryKickTime = t; secondaryLast = Math.floor(secondaryBeat); }
+        const sk = t - secondaryKickTime;
+        overlay = sk < 0.35 ? secondary.level * Math.exp(-sk * 18) * Math.sin(2 * Math.PI * (53 * sk + (102 / 36) * (1 - Math.exp(-36 * sk)))) : 0;
+      }
+      const mono = kick + kickClick + bass + snare + hats + rumble + crackle + overlay;
+      left[i] = gain * (mono + pad + 0.02 * oscillator(261.6, t));
+      right[i] = gain * (mono + pad * 0.6 - 0.025 * oscillator(261.6, t));
+    }
+    callbacks(left, right, begin / rate);
+  }
+}
+
+function makeEngine(rate, bounds, preferred, focus = 0) {
+  let estimates = [], frames = 0;
+  let masterWrites = [];
+  let tracker = new context.TempoFollower(bpm => { masterWrites.push(bpm); tracker.setMaster(bpm); });
+  tracker.setMaster(preferred);
+  let history;
+  const extractor = new context.EnvelopeExtractor(rate, (low, mid, rms) => {
+    history.push(low, mid, rms);
+    frames++;
+    if (frames % Math.round(extractor.frameRate * 0.65) === 0) {
+      const result = context.estimateTempo(history.ordered(), extractor.frameRate, bounds,
+        tracker.locked ?? preferred, focus);
+      tracker.update(result);
+      estimates.push({time: frames / extractor.frameRate, bpm: result?.bpm, confidence: result?.confidence,
+        confident: result?.confident, locked: tracker.locked, status: tracker.status});
+    }
+  });
+  history = new context.EnvelopeHistory(extractor.frameRate);
+  return {extractor, tracker, estimates, masterWrites};
+}
+
+const cases = [
+  {bpm: 108, rate: 44100, range: [105,155]},
+  {bpm: 117.3, rate: 48000, range: [105,195], gain: 0.18},
+  {bpm: 125.17, rate: 44100, range: [105,155], missing: true},
+  {bpm: 129.68, rate: 48000, range: [105,155]},
+  {bpm: 136.6, rate: 44100, range: [105,155], gain: 0.55},
+  {bpm: 148.2, rate: 48000, range: [105,155]},
+  {bpm: 174.3, rate: 48000, range: [105,195], style:'breaks', focus: 1},
+  {bpm: 95.5, rate: 44100, range: [80,120]},
+];
+for (const fixture of cases) {
+  const e = makeEngine(fixture.rate, fixture.range, 120, fixture.focus);
+  e.tracker.setEnabled(true);
+  render({duration: 17, rate: fixture.rate, tempo: fixture.bpm, gain: fixture.gain, missing: fixture.missing,
+    style: fixture.style, callbacks: (l,r) => e.extractor.process(l,r)});
+  const last = e.estimates.at(-1), firstLock = e.estimates.find(x => x.locked !== null);
+  console.log(`Synthetic ${fixture.bpm} BPM at ${fixture.rate} Hz -> ${last.bpm?.toFixed(3)} BPM, lock ${firstLock?.time.toFixed(2)} s, confidence ${last.confidence?.toFixed(2)}, status ${last.status}`);
+  assert(firstLock, `No lock at ${fixture.bpm} BPM`);
+  assert(Math.abs(last.locked - fixture.bpm) < 0.45, `Locked tempo inaccurate at ${fixture.bpm}: ${last.locked}`);
+  assert(Math.abs(e.masterWrites.at(-1) - fixture.bpm) < 0.5, `Master did not converge to ${fixture.bpm}`);
+}
+
+// A tempo shift inside one continuous audio recording, followed by slow pitch drift.
+const drift = makeEngine(44100,[105,155],128);
+drift.tracker.setEnabled(true);
+const curve = t => t < 18 ? 126.0 : t < 35 ? 140.0 : 140 + Math.min(1.2, (t-35)*0.07);
+render({duration: 54, rate: 44100, tempo: curve, callbacks: (l,r) => drift.extractor.process(l,r)});
+const first = drift.estimates.filter(e=>e.time<17).at(-1);
+const after = drift.estimates.filter(e=>e.time<34).at(-1);
+const final = drift.estimates.at(-1);
+console.log(`Tempo change/drift: ${first.locked.toFixed(2)} -> ${after.locked.toFixed(2)} -> ${final.locked.toFixed(2)} BPM`);
+assert(Math.abs(first.locked - 126) < 0.5);
+assert(Math.abs(after.locked - 140) < 0.5);
+assert(Math.abs(final.locked - 141.2) < 0.65);
+// Silence eventually loses fresh evidence and never writes an invented tempo.
+const oldWrites = drift.masterWrites.length;
+for(let i=0;i<5*44100;i+=2048){const zero = new Float32Array(2048); drift.extractor.process(zero,zero);}
+assert.equal(drift.tracker.fresh,false);
+assert(drift.masterWrites.length-oldWrites <= 2, 'Silence should stop tempo writes');
+
+// Uncorrelated audio and a quiet input should never lock a tempo.
+const noisy = makeEngine(48000,[105,155],126);
+let rng=12345;
+for(let i=0;i<18*48000;i+=2048){
+  const a=new Float32Array(2048),b=new Float32Array(2048);
+  for(let j=0;j<a.length;j++){rng=(rng*1664525+1013904223)>>>0;a[j]=(rng/4294967296-0.5)*0.05;b[j]=-a[j];}
+  noisy.extractor.process(a,b);
+}
+assert.equal(noisy.tracker.locked,null,'Uncorrelated noise must not lock');
+
+// State transitions, confidence, built-in follower conflict, range reset and hold.
+const writes=[];
+const state=new context.TempoFollower(bpm=>{ writes.push(bpm); state.setMaster(bpm); });
+const stable = bpm => ({bpm,confident:true,confidence:0.9,margin:0.2});
+state.setMaster(122);
+state.update(stable(128)); state.update(stable(128.1)); state.update(stable(128));
+assert.equal(writes.length,0,'Hold must keep master unchanged');
+state.setEnabled(true); assert.equal(writes.at(-1),128);
+state.setEnabled(false); state.update(stable(129.4)); assert.equal(writes.length,1);
+state.setEnabled(true); assert(writes.length===2);
+state.setNativeActive(true); state.update(stable(129.2)); assert.equal(writes.length,2);
+state.setNativeActive(false);
+state.update({bpm:160,confident:false}); assert.equal(writes.length,2);
+state.update(stable(138)); state.update(stable(138.05)); assert.equal(writes.length,2);
+state.update(stable(138.1)); state.update(stable(138.05)); state.update(stable(138.05));
+assert(Math.abs(writes.at(-1) - 138.05) < 0.051);
+const beforeOctave = writes.length;
+for(let i=0;i<10;i++) state.update({bpm:184,confident:true,confidence:0.25,margin:0.03});
+assert.equal(writes.length,beforeOctave,'A weak large tempo change must not change Live tempo');
+state.reacquire(); assert.equal(state.locked,null); assert.equal(state.fresh,false);
+console.log('Hold/follow, competing native follower, uncertain estimates, stable tempo changes and rescan: PASS');
+
+// Exercise the real Max entry point with a mock of the documented buffer API,
+// including ring wraps and uneven snapshot intervals.
+const bufferLength = 48000 * 4;
+const ringLeft = new Float32Array(bufferLength), ringRight = new Float32Array(bufferLength);
+context.Buffer = function(name) {
+  assert.equal(name,'vinyl-tempo-follow-audio-v1');
+  this.framecount=()=>bufferLength;
+  this.channelcount=()=>2;
+  this.peek=(channel,start,count)=>Array.from((channel===1?ringLeft:ringRight).subarray(start,start+count));
+};
+context.samplerate(48000);
+context.master(120);
+context.follow(1);
+let writeHead=0, accumulated=0, nextSnapshot=5371, outputTempo=[];
+const previousOutlet=context.outlet;
+context.outlet=(...args)=>{previousOutlet(...args);if(args[0]===0){outputTempo.push(args[1]);context.master(args[1]);}};
+render({duration:17,rate:48000,tempo:128.35,callbacks:(l,r)=>{
+  for(let i=0;i<l.length;i++){
+    ringLeft[writeHead]=l[i];ringRight[writeHead]=r[i];
+    writeHead=(writeHead+1)%bufferLength;
+    if(++accumulated>=nextSnapshot){
+      context.msg_float(writeHead/bufferLength);
+      accumulated=0;
+      nextSnapshot=4181+(nextSnapshot*17)%2600;
+    }
+  }
+}});
+assert(outputTempo.length>0,'Audio buffer entry point must emit an actual tempo');
+assert(Math.abs(outputTempo.at(-1)-128.35)<0.4,'Ring-buffer timing must preserve tempo through wrap and snapshot jitter');
+console.log(`Circular audio buffer and automatic master BPM output: ${outputTempo.at(-1)} BPM — PASS`);

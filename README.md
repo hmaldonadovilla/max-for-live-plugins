@@ -7,6 +7,7 @@ An open-source collection of Max for Live audio and MIDI devices for live perfor
 | Plugin | Devices | Description |
 | --- | --- | --- |
 | [Vinyl Key Follow](plugins/vinyl-key-follow) | Vinyl Key Detector, Vinyl Key Transpose | Estimate the key of incoming audio and transpose MIDI instruments in real time. |
+| [Vinyl Tempo Follow](plugins/vinyl-tempo-follow) | Vinyl Tempo Follow | Detect a stable tempo from external electronic music and follow it with Live’s global BPM. |
 
 Each plugin has its own source code, installable devices, documentation and tests in `plugins/`.
 

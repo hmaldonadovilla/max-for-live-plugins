@@ -8,11 +8,14 @@ permissions:
   contents: read
 
 jobs:
-  vinyl-key-follow:
+  validate:
+    strategy:
+      matrix:
+        plugin: [vinyl-key-follow, vinyl-tempo-follow]
     runs-on: ubuntu-latest
     defaults:
       run:
-        working-directory: plugins/vinyl-key-follow
+        working-directory: plugins/${{ matrix.plugin }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -23,5 +26,5 @@ jobs:
           node-version: '22'
       - name: Verify generated devices
         run: python scripts/build.py --check
-      - name: Test key detection and MIDI processing
+      - name: Test plugin analysis and control
         run: node tests/validate.js
