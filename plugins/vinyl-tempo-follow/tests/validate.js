@@ -75,8 +75,8 @@ function makeEngine(rate, bounds, preferred, focus = 0) {
   let tracker = new context.TempoFollower(bpm => { masterWrites.push(bpm); tracker.setMaster(bpm); });
   tracker.setMaster(preferred);
   let history;
-  const extractor = new context.EnvelopeExtractor(rate, (low, mid, rms, phase, kick) => {
-    history.push(low, mid, rms, phase, kick);
+  const extractor = new context.EnvelopeExtractor(rate, (low, mid, rms, phase) => {
+    history.push(low, mid, rms, phase);
     frames++;
     if (frames % Math.round(extractor.frameRate * 0.65) === 0) {
       const result = context.estimateTempo(history.ordered(), extractor.frameRate, bounds,
@@ -130,22 +130,28 @@ for(let i=0;i<5*44100;i+=2048){const zero = new Float32Array(2048); drift.extrac
 assert.equal(drift.tracker.fresh,false);
 assert(drift.masterWrites.length-oldWrites <= 2, 'Silence should stop tempo writes');
 
-// A kickless breakdown followed by regular, misleading percussion must not
-// undo the stable record tempo when Kick focus is selected.
+// A performer can freeze the aligned BPM before a kickless breakdown, even
+// when the detector subsequently locks onto a different percussion pulse.
 const breakdown = makeEngine(48000,[105,155],128);
 breakdown.tracker.setEnabled(true);
 const feedBreakdown = (seconds, tempo, style) => render({duration:seconds,rate:48000,tempo,style,
   callbacks:(l,r)=>breakdown.extractor.process(l,r)});
 feedBreakdown(16,128);
 const priorTempo=breakdown.tracker.masterBpm;
-feedBreakdown(6,128,'ambient');
+breakdown.tracker.setEnabled(false);
 const breakdownWrites=breakdown.masterWrites.length;
+feedBreakdown(6,128,'ambient');
 feedBreakdown(16,112,'percussion');
-console.log(`Kickless buildup: ${priorTempo.toFixed(1)} -> ${breakdown.tracker.masterBpm.toFixed(1)} BPM`);
-assert(Math.abs(breakdown.tracker.masterBpm-priorTempo)<0.4,'Kick focus must hold through misleading percussion');
-assert(breakdown.masterWrites.slice(breakdownWrites).every(bpm=>Math.abs(bpm-priorTempo)<0.4),'No incorrect tempo may be written during the buildup');
+const buildupDetection=breakdown.tracker.locked;
+console.log(`Manual Hold: detected ${buildupDetection.toFixed(1)} BPM during the buildup, Live remains ${breakdown.tracker.masterBpm.toFixed(1)} BPM`);
+assert(Math.abs(buildupDetection-112)<0.4,'The previous adaptive detector should still detect the percussion pulse');
+assert.equal(breakdown.tracker.masterBpm,priorTempo,'Hold must keep the actual Live tempo frozen');
+assert.equal(breakdown.masterWrites.length,breakdownWrites,'Hold must prevent all new BPM writes');
 feedBreakdown(16,128);
-assert(breakdown.tracker.fresh,'Kick focus must reacquire when the kick returns');
+assert(breakdown.tracker.fresh,'Detection must reacquire the original tempo when the kick returns');
+assert(Math.abs(breakdown.tracker.locked-128)<0.4);
+assert.equal(breakdown.masterWrites.length,breakdownWrites);
+breakdown.tracker.setEnabled(true);
 assert(Math.abs(breakdown.tracker.masterBpm-128)<0.4);
 const percussionBalanced = makeEngine(48000,[105,155],128,1);
 percussionBalanced.tracker.setEnabled(true);
@@ -230,8 +236,8 @@ function runPhaseSimulation(offset, tempo = 128.35, rate = 48000, trimMs = 0) {
   tracker.setPlaying(true);
   tracker.setPhaseEnabled(true);
   let phaseHistory;
-  const extractor = new context.EnvelopeExtractor(rate, (low, mid, rms, phase, kick) => {
-    phaseHistory.push(low, mid, rms, phase, kick);
+  const extractor = new context.EnvelopeExtractor(rate, (low, mid, rms, phase) => {
+    phaseHistory.push(low, mid, rms, phase);
     frames++;
     if (frames % Math.round(extractor.frameRate * 0.6) !== 0) return;
     const window = phaseHistory.ordered();
@@ -281,7 +287,11 @@ function checkRelease(action) {
   assert.equal(writes.at(-1),128,'Last emitted BPM must restore the base tempo');
 }
 checkRelease(t=>t.setPhaseEnabled(false));
-checkRelease(t=>t.setEnabled(false));
+checkRelease(t=>{
+  t.setEnabled(false);
+  for(let i=0;i<8;i++) t.update(stable(112),{error:-0.2,milliseconds:-107.1,quality:0.8});
+  assert.equal(t.locked,112,'Detection continues while Hold disables both tempo and phase writes');
+});
 checkRelease(t=>t.setPlaying(false));
 checkRelease(t=>t.setDeviceActive(false));
 checkRelease(t=>t.update(null));
@@ -355,8 +365,8 @@ function simulateCalibration(delay,silent=false) {
   const cal=new context.LatencyCalibration(120);
   let outcome=null, frames=0;
   let window;
-  const ex=new context.EnvelopeExtractor(48000,(l,m,r,p,k)=>{
-    window.push(l,m,r,p,k);
+  const ex=new context.EnvelopeExtractor(48000,(l,m,r,p)=>{
+    window.push(l,m,r,p);
     if(++frames % Math.round(ex.frameRate*0.6)===0 && !outcome) outcome=cal.update(window.ordered(),ex.frameRate,0.6);
   });
   window=new context.EnvelopeHistory(ex.frameRate);

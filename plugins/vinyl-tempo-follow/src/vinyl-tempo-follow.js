@@ -106,12 +106,7 @@ EnvelopeExtractor.prototype.pushEnvelope = function(low, mid, rms, phase) {
     this.midHistory[index] = hi;
     this.historyIndex++;
     if (oldLow === undefined) return;
-    var lowFlux = Math.max(0, lo - oldLow), midFlux = Math.max(0, hi - oldMid);
-    // Reject the bass-band leakage of bright transients. The ratio uses the
-    // original band energies, so changing the input gain has little effect.
-    var bassDominance = low / Math.max(0.0001, mid);
-    var kick = lowFlux * clamp((bassDominance - 0.85) / 0.65, 0, 1);
-    this.emit(lowFlux, midFlux, rms, phase, kick);
+    this.emit(Math.max(0, lo - oldLow), Math.max(0, hi - oldMid), rms, phase);
 };
 
 function EnvelopeHistory(rate) {
@@ -120,31 +115,28 @@ function EnvelopeHistory(rate) {
     this.mid = [];
     this.rms = [];
     this.phase = [];
-    this.kick = [];
     this.position = 0;
     this.count = 0;
 }
 
-EnvelopeHistory.prototype.push = function(low, mid, rms, phase, kick) {
+EnvelopeHistory.prototype.push = function(low, mid, rms, phase) {
     this.low[this.position] = low;
     this.mid[this.position] = mid;
     this.rms[this.position] = rms;
     this.phase[this.position] = phase;
-    this.kick[this.position] = kick || 0;
     this.position = (this.position + 1) % this.capacity;
     this.count = Math.min(this.capacity, this.count + 1);
 };
 
 EnvelopeHistory.prototype.ordered = function() {
     if (this.count < this.capacity) {
-        return {low: this.low.slice(), mid: this.mid.slice(), rms: this.rms.slice(), phase: this.phase.slice(), kick: this.kick.slice()};
+        return {low: this.low.slice(), mid: this.mid.slice(), rms: this.rms.slice(), phase: this.phase.slice()};
     }
     return {
         low: this.low.slice(this.position).concat(this.low.slice(0, this.position)),
         mid: this.mid.slice(this.position).concat(this.mid.slice(0, this.position)),
         rms: this.rms.slice(this.position).concat(this.rms.slice(0, this.position)),
-        phase: this.phase.slice(this.position).concat(this.phase.slice(0, this.position)),
-        kick: this.kick.slice(this.position).concat(this.kick.slice(0, this.position))
+        phase: this.phase.slice(this.position).concat(this.phase.slice(0, this.position))
     };
 };
 
@@ -382,36 +374,9 @@ function hasRecentPulse(history, rate) {
     return Math.max(lowStats.deviation, midStats.deviation) >= 0.007;
 }
 
-// Only accept a Kick-mode candidate if recent bass-dominant attacks support
-// that beat grid. Mid-range percussion can maintain a strong autocorrelation
-// in a breakdown even when the record's kick has disappeared.
-function hasRecentKick(history, rate) {
-    if (!history.kick || history.kick.length < Math.round(1.8 * rate)) return false;
-    var count = Math.round(1.8 * rate);
-    var kick = moments(history.kick.slice(-count)).deviation;
-    var low = moments(history.low.slice(-count)).deviation;
-    var mid = moments(history.mid.slice(-count)).deviation;
-    return kick >= 0.004 && kick >= 0.35 * Math.max(low, mid);
-}
-
-function kickSupportsTempo(history, rate, bpm) {
-    var period = 60 * rate / bpm;
-    var kick = history.kick.slice(-Math.round(6 * rate));
-    var lag = Math.round(period);
-    var radius = Math.max(2, Math.round(period * 0.025));
-    var correlation = autocorrelation(kick, 2 * lag + radius);
-    var first = Math.max.apply(null, correlation.slice(lag - radius, lag + radius + 1));
-    var second = Math.max.apply(null, correlation.slice(2 * lag - radius, 2 * lag + radius + 1));
-    return first >= 0.20 && second >= 0.20;
-}
-
 function estimateTempo(history, rate, bounds, preferred, focus) {
     var n = history.low.length;
     if (n < MIN_SECONDS * rate || !hasRecentPulse(history, rate)) return null;
-    var kickMode = focus !== 1;
-    if (kickMode && !hasRecentKick(history, rate)) {
-        return {confident: false, reason: "Waiting for kick / holding"};
-    }
     var minLag = Math.ceil(60 * rate / bounds[1]);
     var maxLag = Math.floor(60 * rate / bounds[0]);
     var maxHarmonicLag = Math.min(n - 2, 3 * maxLag + 4);
@@ -420,7 +385,7 @@ function estimateTempo(history, rate, bounds, preferred, focus) {
     var lowStats = moments(history.low), midStats = moments(history.mid);
     // The balanced setting is useful for records led by snares or breakbeats.
     var lowWeight = focus === 1 ? 0.58 : 0.83;
-    if (!kickMode && lowStats.deviation < 0.012 && midStats.deviation > lowStats.deviation * 2) lowWeight = 0.18;
+    if (lowStats.deviation < 0.012 && midStats.deviation > lowStats.deviation * 2) lowWeight = 0.18;
     if (midStats.deviation < 0.008 && lowStats.deviation > midStats.deviation * 2) lowWeight = 0.98;
     var correlation = [];
     for (var i = 0; i <= maxHarmonicLag; i++) {
@@ -463,9 +428,6 @@ function estimateTempo(history, rate, bounds, preferred, focus) {
     var finalBpm = clamp(60 * rate / period, bounds[0], bounds[1]);
     var confidence = clamp((best.score - 0.12) / 0.68, 0, 1) * 0.8
         + clamp(margin / 0.20, 0, 1) * 0.2;
-    if (kickMode && !kickSupportsTempo(history, rate, finalBpm)) {
-        return {bpm: finalBpm, confident: false, reason: "Unconfirmed kick grid / holding", confidence: confidence};
-    }
     return {bpm: finalBpm, score: best.score, margin: margin, confidence: confidence,
         confident: (best.score >= MIN_CORRELATION && margin >= MIN_MARGIN)
             || (best.score >= 0.16 && margin >= 0.10)};
@@ -588,7 +550,7 @@ TempoFollower.prototype.update = function(result, phaseResult) {
         this.candidate = null;
         this.pending = 0;
         this.fresh = false;
-        this.status = result ? (result.reason || "Uncertain pulse / holding") : "Listening / holding last tempo";
+        this.status = result ? "Uncertain pulse / holding" : "Listening / holding last tempo";
         return;
     }
     var bpm = result.bpm;
@@ -706,8 +668,8 @@ function showPhase() {
     if (nudge !== lastNudge) { outlet(5, "set", nudge); lastNudge = nudge; }
 }
 
-function onEnvelope(low, mid, rms, phase, kick) {
-    history.push(low, mid, rms, phase, kick);
+function onEnvelope(low, mid, rms, phase) {
+    history.push(low, mid, rms, phase);
     framesSinceEstimate++;
     if (framesSinceEstimate < ESTIMATE_INTERVAL * extractor.frameRate) return;
     framesSinceEstimate = 0;
