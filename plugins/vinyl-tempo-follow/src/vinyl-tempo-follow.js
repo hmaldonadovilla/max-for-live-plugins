@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: MIT — Copyright (c) 2026 Hector Maldonado */
 /* Vinyl Tempo Follow — Max 8 / Live 11. Sample-clock-based tempo estimation. */
 inlets = 1;
-outlets = 6;
+outlets = 7;
 autowatch = 0;
 
 var BUFFER_NAME = "vinyl-tempo-follow-audio-v2";
@@ -18,6 +18,7 @@ var MAX_NUDGE_BPM = 3.0;
 var PHASE_DEADBAND = 0.015;
 var PHASE_GAIN = 21;
 var NUDGE_SLEW = 0.9;
+var MAX_TRIM_MS = 150;
 
 function clamp(value, minimum, maximum) {
     return Math.max(minimum, Math.min(maximum, value));
@@ -105,7 +106,12 @@ EnvelopeExtractor.prototype.pushEnvelope = function(low, mid, rms, phase) {
     this.midHistory[index] = hi;
     this.historyIndex++;
     if (oldLow === undefined) return;
-    this.emit(Math.max(0, lo - oldLow), Math.max(0, hi - oldMid), rms, phase);
+    var lowFlux = Math.max(0, lo - oldLow), midFlux = Math.max(0, hi - oldMid);
+    // Reject the bass-band leakage of bright transients. The ratio uses the
+    // original band energies, so changing the input gain has little effect.
+    var bassDominance = low / Math.max(0.0001, mid);
+    var kick = lowFlux * clamp((bassDominance - 0.85) / 0.65, 0, 1);
+    this.emit(lowFlux, midFlux, rms, phase, kick);
 };
 
 function EnvelopeHistory(rate) {
@@ -114,28 +120,31 @@ function EnvelopeHistory(rate) {
     this.mid = [];
     this.rms = [];
     this.phase = [];
+    this.kick = [];
     this.position = 0;
     this.count = 0;
 }
 
-EnvelopeHistory.prototype.push = function(low, mid, rms, phase) {
+EnvelopeHistory.prototype.push = function(low, mid, rms, phase, kick) {
     this.low[this.position] = low;
     this.mid[this.position] = mid;
     this.rms[this.position] = rms;
     this.phase[this.position] = phase;
+    this.kick[this.position] = kick || 0;
     this.position = (this.position + 1) % this.capacity;
     this.count = Math.min(this.capacity, this.count + 1);
 };
 
 EnvelopeHistory.prototype.ordered = function() {
     if (this.count < this.capacity) {
-        return {low: this.low.slice(), mid: this.mid.slice(), rms: this.rms.slice(), phase: this.phase.slice()};
+        return {low: this.low.slice(), mid: this.mid.slice(), rms: this.rms.slice(), phase: this.phase.slice(), kick: this.kick.slice()};
     }
     return {
         low: this.low.slice(this.position).concat(this.low.slice(0, this.position)),
         mid: this.mid.slice(this.position).concat(this.mid.slice(0, this.position)),
         rms: this.rms.slice(this.position).concat(this.rms.slice(0, this.position)),
-        phase: this.phase.slice(this.position).concat(this.phase.slice(0, this.position))
+        phase: this.phase.slice(this.position).concat(this.phase.slice(0, this.position)),
+        kick: this.kick.slice(this.position).concat(this.kick.slice(0, this.position))
     };
 };
 
@@ -245,7 +254,8 @@ function fitBeatGrid(low, mid, lowWeight, period, rate, seconds) {
         concentration: concentration,
         residual: deviation,
         length: n,
-        lastOnset: points[points.length - 1].location
+        lastOnset: points[points.length - 1].location,
+        points: points
     };
 }
 
@@ -288,6 +298,64 @@ function estimatePhase(history, rate, bpm, focus, trimMs) {
     return {error: error, milliseconds: error * 60000 / bpm, quality: grid.concentration};
 }
 
+// During calibration the user plays a single reference click per beat through
+// the same output/mixer return as the Live instruments. Measure its arrival
+// against the recorded host phasor, with no phase correction applied.
+function measureLoopback(history, rate, bpm) {
+    var count = Math.min(history.low.length, Math.round(7 * rate));
+    if (count < 6 * rate || !hasRecentPulse(history, rate) || !history.phase) return null;
+    var period = 60 * rate / bpm;
+    var phase = history.phase.slice(-count);
+    if (phase.length !== count) return null;
+    for (var i = 0; i < phase.length; i++) {
+        if (phase[i] === null || !isFinite(phase[i])) return null;
+        if (i > 0 && Math.abs(wrapSigned(phase[i] - phase[i - 1]) - 1 / period) > 0.004) return null;
+    }
+    var lowStats = moments(history.low.slice(-count)), midStats = moments(history.mid.slice(-count));
+    var lowWeight = lowStats.deviation > midStats.deviation * 1.1 ? 0.75 : 0.20;
+    var grid = fitBeatGrid(history.low, history.mid, lowWeight, period, rate, 7);
+    if (!grid || grid.concentration < 0.45 || grid.residual > 0.025 * period
+        || grid.points.length < 0.75 * (count / period - 1)) return null;
+    var arrivals = [], sine = 0, cosine = 0;
+    for (var p = 0; p < grid.points.length; p++) {
+        var location = grid.points[p].location;
+        var index = Math.floor(location);
+        var arrival = wrapUnit(phase[index] + (location - index) * wrapSigned(phase[index + 1] - phase[index]));
+        arrivals.push(arrival);
+        sine += Math.sin(2 * Math.PI * arrival);
+        cosine += Math.cos(2 * Math.PI * arrival);
+    }
+    var meanPhase = Math.atan2(sine, cosine) / (2 * Math.PI);
+    for (var a = 0; a < arrivals.length; a++) {
+        if (Math.abs(wrapSigned(arrivals[a] - meanPhase)) * 60000 / bpm > 12) return null;
+    }
+    if (count - 1 - grid.lastOnset > 1.65 * period) return null;
+    return meanPhase * 60000 / bpm;
+}
+
+function LatencyCalibration(bpm) {
+    this.bpm = bpm;
+    this.elapsed = 0;
+    this.readings = [];
+}
+
+LatencyCalibration.prototype.update = function(history, rate, elapsed) {
+    this.elapsed += elapsed;
+    var arrival = measureLoopback(history, rate, this.bpm);
+    if (arrival === null) this.readings = [];
+    else {
+        this.readings.push(arrival);
+        if (this.readings.length > 4) this.readings.shift();
+        if (this.readings.length === 4 && Math.max.apply(null, this.readings) - Math.min.apply(null, this.readings) <= 8) {
+            var mean = moments(this.readings).mean;
+            if (Math.abs(mean) > MAX_TRIM_MS) return {message: "Return delay out of range"};
+            return {trim: Math.round(-mean)};
+        }
+    }
+    if (this.elapsed >= 16) return {message: "No stable return click"};
+    return null;
+};
+
 function PhaseController() {
     this.correction = 0;
 }
@@ -314,9 +382,36 @@ function hasRecentPulse(history, rate) {
     return Math.max(lowStats.deviation, midStats.deviation) >= 0.007;
 }
 
+// Only accept a Kick-mode candidate if recent bass-dominant attacks support
+// that beat grid. Mid-range percussion can maintain a strong autocorrelation
+// in a breakdown even when the record's kick has disappeared.
+function hasRecentKick(history, rate) {
+    if (!history.kick || history.kick.length < Math.round(1.8 * rate)) return false;
+    var count = Math.round(1.8 * rate);
+    var kick = moments(history.kick.slice(-count)).deviation;
+    var low = moments(history.low.slice(-count)).deviation;
+    var mid = moments(history.mid.slice(-count)).deviation;
+    return kick >= 0.004 && kick >= 0.35 * Math.max(low, mid);
+}
+
+function kickSupportsTempo(history, rate, bpm) {
+    var period = 60 * rate / bpm;
+    var kick = history.kick.slice(-Math.round(6 * rate));
+    var lag = Math.round(period);
+    var radius = Math.max(2, Math.round(period * 0.025));
+    var correlation = autocorrelation(kick, 2 * lag + radius);
+    var first = Math.max.apply(null, correlation.slice(lag - radius, lag + radius + 1));
+    var second = Math.max.apply(null, correlation.slice(2 * lag - radius, 2 * lag + radius + 1));
+    return first >= 0.20 && second >= 0.20;
+}
+
 function estimateTempo(history, rate, bounds, preferred, focus) {
     var n = history.low.length;
     if (n < MIN_SECONDS * rate || !hasRecentPulse(history, rate)) return null;
+    var kickMode = focus !== 1;
+    if (kickMode && !hasRecentKick(history, rate)) {
+        return {confident: false, reason: "Waiting for kick / holding"};
+    }
     var minLag = Math.ceil(60 * rate / bounds[1]);
     var maxLag = Math.floor(60 * rate / bounds[0]);
     var maxHarmonicLag = Math.min(n - 2, 3 * maxLag + 4);
@@ -325,7 +420,7 @@ function estimateTempo(history, rate, bounds, preferred, focus) {
     var lowStats = moments(history.low), midStats = moments(history.mid);
     // The balanced setting is useful for records led by snares or breakbeats.
     var lowWeight = focus === 1 ? 0.58 : 0.83;
-    if (lowStats.deviation < 0.012 && midStats.deviation > lowStats.deviation * 2) lowWeight = 0.18;
+    if (!kickMode && lowStats.deviation < 0.012 && midStats.deviation > lowStats.deviation * 2) lowWeight = 0.18;
     if (midStats.deviation < 0.008 && lowStats.deviation > midStats.deviation * 2) lowWeight = 0.98;
     var correlation = [];
     for (var i = 0; i <= maxHarmonicLag; i++) {
@@ -368,6 +463,9 @@ function estimateTempo(history, rate, bounds, preferred, focus) {
     var finalBpm = clamp(60 * rate / period, bounds[0], bounds[1]);
     var confidence = clamp((best.score - 0.12) / 0.68, 0, 1) * 0.8
         + clamp(margin / 0.20, 0, 1) * 0.2;
+    if (kickMode && !kickSupportsTempo(history, rate, finalBpm)) {
+        return {bpm: finalBpm, confident: false, reason: "Unconfirmed kick grid / holding", confidence: confidence};
+    }
     return {bpm: finalBpm, score: best.score, margin: margin, confidence: confidence,
         confident: (best.score >= MIN_CORRELATION && margin >= MIN_MARGIN)
             || (best.score >= 0.16 && margin >= 0.10)};
@@ -490,7 +588,7 @@ TempoFollower.prototype.update = function(result, phaseResult) {
         this.candidate = null;
         this.pending = 0;
         this.fresh = false;
-        this.status = result ? "Uncertain pulse / holding" : "Listening / holding last tempo";
+        this.status = result ? (result.reason || "Uncertain pulse / holding") : "Listening / holding last tempo";
         return;
     }
     var bpm = result.bpm;
@@ -561,6 +659,8 @@ var lastStatus = "";
 var lastPhase = "";
 var lastNudge = "";
 var phaseTrimMs = 0;
+var calibration = null;
+var calibrationMessage = "";
 var follower = new TempoFollower(function(bpm) { outlet(0, bpm); });
 
 function showDetected() {
@@ -598,17 +698,26 @@ function showPhase() {
         !reading || !follower.fresh ? "Waiting for stable beats" :
         Math.abs(follower.phase.correction) >= 0.05 ? "Nudge " + (follower.phase.correction > 0 ? "+" : "") + follower.phase.correction.toFixed(1) + " BPM" :
         Math.abs(reading.error) <= PHASE_DEADBAND ? "Aligned" : "Waiting to nudge";
+    if (calibration || calibrationMessage) {
+        text = calibration ? "Measuring return..." : "Calibration";
+        nudge = calibration ? "Play Live click only" : calibrationMessage;
+    }
     if (text !== lastPhase) { outlet(4, "set", text); lastPhase = text; }
     if (nudge !== lastNudge) { outlet(5, "set", nudge); lastNudge = nudge; }
 }
 
-function onEnvelope(low, mid, rms, phase) {
-    history.push(low, mid, rms, phase);
+function onEnvelope(low, mid, rms, phase, kick) {
+    history.push(low, mid, rms, phase, kick);
     framesSinceEstimate++;
     if (framesSinceEstimate < ESTIMATE_INTERVAL * extractor.frameRate) return;
     framesSinceEstimate = 0;
-    var reference = follower.locked !== null ? follower.locked : follower.masterBpm;
     var window = history.ordered();
+    if (calibration) {
+        var outcome = calibration.update(window, extractor.frameRate, ESTIMATE_INTERVAL);
+        if (outcome) finishCalibration(outcome);
+        return;
+    }
+    var reference = follower.locked !== null ? follower.locked : follower.masterBpm;
     latestResult = estimateTempo(window, extractor.frameRate, RANGES[selectedRange], reference, selectedFocus);
     var result = follower.playing && latestResult && latestResult.confident ?
         estimatePhase(window, extractor.frameRate, latestResult.bpm, selectedFocus, phaseTrimMs) : null;
@@ -618,7 +727,44 @@ function onEnvelope(low, mid, rms, phase) {
     showPhase();
 }
 
+function finishCalibration(outcome) {
+    calibration = null;
+    history = new EnvelopeHistory(extractor.frameRate);
+    framesSinceEstimate = 0;
+    latestResult = null;
+    follower.reacquire();
+    if (typeof outcome.trim === "number") {
+        phaseTrimMs = outcome.trim;
+        outlet(6, phaseTrimMs);
+        calibrationMessage = "Trim " + phaseTrimMs + " ms calibrated";
+    } else calibrationMessage = outcome.message;
+    showDetected();
+    showStatus();
+    showPhase();
+}
+
+function calibrate() {
+    if (calibration) {
+        finishCalibration({message: "Calibration cancelled"});
+        return;
+    }
+    if (follower.enabled || follower.nativeActive) calibrationMessage = "Set Hold / disable Live Follow";
+    else if (!follower.deviceActive || !follower.playing) calibrationMessage = "Start Live transport";
+    else if (follower.masterBpm === null || follower.masterBpm < 60 || follower.masterBpm > 180) {
+        calibrationMessage = "Set fixed 60-180 BPM";
+    } else {
+        calibrationMessage = "";
+        resetAnalysis();
+        calibration = new LatencyCalibration(follower.masterBpm);
+    }
+    showPhase();
+}
+
 function resetAnalysis() {
+    if (calibration) {
+        calibration = null;
+        calibrationMessage = "Calibration interrupted";
+    }
     extractor = new EnvelopeExtractor(sampleRate, onEnvelope);
     history = new EnvelopeHistory(extractor.frameRate);
     framesSinceEstimate = 0;
@@ -682,10 +828,29 @@ function msg_float(phase) {
     extractor.process(left, right, livePhase);
 }
 
-function follow(value) { follower.setEnabled(value); showStatus(); showPhase(); }
-function master(value) { follower.setMaster(value); showMaster(); showStatus(); }
-function nativefollower(value) { follower.setNativeActive(value); showStatus(); showPhase(); }
-function playing(value) { follower.setPlaying(value); showPhase(); }
+function follow(value) {
+    if (value) {
+        if (calibration) finishCalibration({message: "Calibration cancelled"});
+        calibrationMessage = "";
+    }
+    follower.setEnabled(value);
+    showStatus(); showPhase();
+}
+function master(value) {
+    follower.setMaster(value);
+    if (calibration && Math.abs(follower.masterBpm - calibration.bpm) > 0.15) finishCalibration({message: "Tempo changed; retry"});
+    showMaster(); showStatus();
+}
+function nativefollower(value) {
+    follower.setNativeActive(value);
+    if (value && calibration) finishCalibration({message: "Disable Live Follow"});
+    showStatus(); showPhase();
+}
+function playing(value) {
+    follower.setPlaying(value);
+    if (!value && calibration) finishCalibration({message: "Transport stopped; retry"});
+    showPhase();
+}
 function deviceactive(value) {
     var active = Boolean(value);
     if (active === follower.deviceActive) return;
@@ -693,8 +858,17 @@ function deviceactive(value) {
     resetAnalysis();
 }
 function phasesync(value) { follower.setPhaseEnabled(value); showPhase(); }
-function phasetrim(value) { phaseTrimMs = clamp(value, -150, 150); follower.clearPhase(true); follower.phaseResult = null; showPhase(); }
+function phasetrim(value) {
+    var next = clamp(value, -MAX_TRIM_MS, MAX_TRIM_MS);
+    if (!calibration && next === phaseTrimMs) return;
+    phaseTrimMs = next;
+    if (calibration) finishCalibration({message: "Calibration cancelled"});
+    calibrationMessage = "";
+    follower.clearPhase(true);
+    follower.phaseResult = null;
+    showPhase();
+}
 function range(value) { selectedRange = clamp(Math.round(value), 0, RANGES.length - 1); resetAnalysis(); }
 function focus(value) { selectedFocus = value ? 1 : 0; resetAnalysis(); }
-function rescan() { resetAnalysis(); }
+function rescan() { calibrationMessage = ""; resetAnalysis(); }
 function loadbang() { resetAnalysis(); showMaster(); }

@@ -24,7 +24,7 @@ def audio_device():
     p.obj("snapshot", "snapshot~ 125", (155, 150, 100, 22), 2, 1, ["float"])
     p.obj("defer", "deferlow", (155, 190, 65, 22), 1, 1)
     p.obj("dsp", "dspstate~", (510, 100, 105, 22), 1, 4, ["int", "float", "int", "int"])
-    p.obj("analyzer", "js vinyl-tempo-follow.js", (155, 250, 190, 22), 1, 6)
+    p.obj("analyzer", "js vinyl-tempo-follow.js", (155, 250, 190, 22), 1, 7)
     p.obj("loaded", "live.thisdevice", (665, 40, 110, 22), 1, 3)
     p.obj("song-path", "live.path live_set", (665, 100, 150, 22), 1, 3)
     p.obj("song-object", "live.object", (665, 210, 105, 22), 2, 2)
@@ -57,7 +57,7 @@ def audio_device():
     p.comment("trim-label", "PHASE TRIM (ms)", (337, 124, 213, 13), (755, 375, 130, 15), 10)
     p.parameters["phase-trim"] = ["Phase trim (ms)", "Phase trim", 0]
     p.box("phase-trim", "live.numbox", (790, 400, 110, 22), 1, 2,
-          presentation=1, presentation_rect=[337, 139, 213, 21], varname="phase-trim",
+          presentation=1, presentation_rect=[337, 139, 105, 21], varname="phase-trim",
           parameter_enable=1, outlettype=["", "float"],
           saved_attribute_attributes={"valueof": {
               "parameter_longname": "Phase trim (ms)", "parameter_shortname": "Phase trim",
@@ -65,6 +65,10 @@ def audio_device():
               "parameter_mmin": -150.0, "parameter_mmax": 150.0,
               "parameter_initial_enable": 1, "parameter_initial": [0],
           }})
+    p.text_button("calibrate", "Calibrate", "Calibrate", (447, 139, 103, 21), (790, 470, 110, 22))
+    p.msg("calibrate-command", "calibrate", 790, 500)
+    p.connect("calibrate", "calibrate-command")
+    p.connect("calibrate-command", "analyzer")
     p.connect("beat-phase", "recorder", inlet=2)
     for channel in range(2):
         p.connect("audio-in", "audio-out", channel, channel)
@@ -96,6 +100,7 @@ def audio_device():
     p.connect("analyzer", "status", 3)
     p.connect("analyzer", "phase-display", 4)
     p.connect("analyzer", "nudge", 5)
+    p.connect("analyzer", "phase-trim", 6)
     for control in ("follow", "range", "focus", "phase-sync", "phase-trim"):
         p.connect("restore-controls", control)
     p.command("phase-command", "phasesync", "phase-sync", "analyzer", 755, 365)

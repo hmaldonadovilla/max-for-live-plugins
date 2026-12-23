@@ -46,16 +46,45 @@ For DJ mixer routing, prefer a feed of the external music alone. A full record-o
 | Follow / Hold | Enable or disable master tempo writes. Detection continues in Hold. The switch is a Live parameter and can be MIDI or key mapped. |
 | Phase Sync | Enable automatic beat alignment while Follow is enabled and Live is playing. Starts off by default and can be MIDI or key mapped. |
 | Live beat phase | Estimated signed phase error in milliseconds. Positive means Live is ahead of the target beat. The status shows the temporary BPM nudge, alignment or waiting for reliable beats. |
-| Phase trim (ms) | Offset the target beat by up to ±150 ms for fixed signal-path delays or a preferred timing feel. Positive shifts Live later relative to the measured beat. |
+| Phase trim (ms) | Offset the target beat by up to ±150 ms for fixed signal-path delays or a preferred timing feel. Negative values advance Live and positive values delay it. |
+| Calibrate | Measure a reference click returning through the physical mixer path and set the stored Phase trim automatically. Requires Hold, a running transport, a fixed tempo and an isolated reference click. |
 | Rescan | Clear the recent audio history and confirm a fresh tempo, while leaving Live's current BPM in place. |
 | BPM range | Electronic 105–195 BPM by default, with narrower House/Techno, Breaks/DnB and Downtempo ranges and a wider range. A narrower range can help resolve half/double or subdivision ambiguities. |
-| Pulse focus | Kick emphasizes low-frequency rhythmic onsets. Balanced increases the influence of mid-band transients and is useful for breakbeats or records with less prominent kicks. |
+| Pulse focus | Kick requires recent bass-dominant rhythmic attacks consistent with the estimated BPM. Balanced also accepts mid-band percussion and is useful for breakbeats or records with less prominent kicks. |
+
+## Compensating for latency
+
+A record played directly through a DJ mixer reaches the listener before an audio interface has captured its signal, sent it to Live for analysis and processing, and played Live's instruments back through the interface and mixer. The peak of an analyzed onset can also occur a few milliseconds after its audible beginning. The phase display measures alignment at the plugin's input and transport clock, so a displayed phase error of zero can coexist with an audible delay at the mixer.
+
+The correct Phase trim depends on the whole listening and recording path, including the interface, sample rate, buffer size, mixer routing, monitoring mode and devices on the Live output path. Live's Audio preferences show reported input and output latency and can provide a starting estimate. The common sample clock used by this device keeps its analysis-buffer and message scheduling delays from being counted as a fixed beat offset.
+
+### Manual calibration by ear
+
+1. Play a steady, kick-led record through the mixer and add a short, quarter-note kick or click in Live so you can hear both through the normal performance output.
+2. Start with **Phase trim = 0 ms**, enable Follow and Phase Sync, and wait for the displayed phase to stabilize.
+3. If Live sounds late, decrease Phase trim in steps of 5–10 ms (for example 0, −10, −20). If Live sounds early, increase the value. Let Phase Sync settle between adjustments.
+4. Fine-tune the trim until the two sounds align. A working setting on one mixer/interface setup is **−50 ms**, which advances Live by approximately one tenth of a beat at 128 BPM. The stored trim is saved with the device in the Live Set.
+5. Recheck after changes to your buffer size, audio route, interface or latency-inducing effects. When monitoring the record directly, the negative of Live's reported overall input-plus-output latency is a possible starting point, with further adjustment by ear.
+
+### Automatic mixer-return calibration
+
+The plugin can measure the actual timing offset when a known Live beat travels through the same output, external mixer and recording input used during a performance. A mixer Record Out carrying Live's returning audio is suitable. The return needs to be audible on the input track where Vinyl Tempo Follow is installed.
+
+1. Stop the record and other sound sources. Route a short Live click or quarter-note kick through the same interface output and mixer channel used by the instruments. The Live metronome can also work if its Cue Out is routed to that same mixer path. Use a single click per beat with no shuffle or repeats.
+2. Keep the Mix input track monitored for analysis, with its audio output routed away from the mixer return to avoid feedback. Confirm the click is present on the Mix input meter.
+3. Put Vinyl Tempo Follow in **Hold**, disable Live's native Tempo Follower, set a fixed tempo (120 BPM recommended) and start Live's transport.
+4. Press **Calibrate** beside Phase trim. The plugin measures the returned reference clicks against Live's internal beat clock. Allow about 8–16 seconds. On success, the measured compensation is written into the Phase trim parameter. Press Calibrate again to cancel the measurement.
+5. Stop the reference click, restart the record, then enable Follow and Phase Sync. Fine-tune by ear if the reference click uses a different output path or transient shape from the instruments.
+
+If the click is absent, the return is unstable, or the measured offset lies outside ±150 ms, calibration leaves the existing trim intact and reports the reason. A fixed tempo between 60 and 180 BPM is required so the expected delay stays within half a beat. This measurement requires a known reference signal on the physical return. Use manual calibration when the mixer does not return Live's output to the detection input. Live's own latency compensation and the reference sound's attack can affect the measured value, so confirm the audible alignment after calibration.
+
+See Ableton's [How Latency Works](https://help.ableton.com/hc/en-us/articles/360010545559-How-Latency-Works) and [monitoring latency guide](https://help.ableton.com/hc/en-us/articles/360011924559-How-to-reduce-latency-while-monitoring) for details on interface buffering and monitoring.
 
 ## Behavior
 
 The detector uses a rolling twelve-second onset history. It looks for a regular pulse after collecting at least five seconds of audio, then confirms consecutive sufficiently consistent estimates before sending the first tempo. Under clear and regular audio the initial lock takes about six to eight seconds. Large tempo changes require stronger evidence and additional confirmation. Small vinyl pitch changes are smoothed over several successive observations, and writes are rounded to 0.1 BPM.
 
-Silence, sparse arrangements, ambiguous rhythms and weak large tempo changes leave the last master tempo in place. The status indicates uncertainty while detection continues. Confidence is a heuristic based on the relative and absolute correlation strengths, expressed as a percentage for readability.
+Silence, sparse arrangements, ambiguous rhythms and weak large tempo changes leave the last master tempo in place. In Kick focus, the detector additionally looks for recent bass-dominant attacks and checks their periodicity against the candidate tempo. When the kick disappears during a breakdown, it holds the established tempo and releases any active phase nudge. Percussion during the buildup must pass the kick evidence checks before it can move the master tempo again. When a regular kick returns, normal following and phase correction resume automatically. Low-frequency percussion or bass patterns with similar spectral and rhythmic characteristics can still be ambiguous. Balanced focus continues to use a wider range of rhythmic evidence. The status indicates uncertainty while detection continues. Confidence is a heuristic based on the relative and absolute correlation strengths, expressed as a percentage for readability.
 
 Phase Sync estimates the beat position from the latest six seconds of onsets whenever tempo and beat evidence are reliable. It uses a signed phase error to gradually nudge Live by up to ±3 BPM around the detected tempo. The correction returns to zero as the beats align. If the rhythmic evidence disappears, Live stops, or the phase switch is disabled, any applied correction is released and tempo follows the last stable estimate. A large phase difference may take several seconds to correct.
 
@@ -63,9 +92,9 @@ The controller aligns quarter-note beats. Cue Live at the intended first beat of
 
 ## Implementation
 
-A rolling audio buffer captures both incoming stereo channels and Live's sample-accurate quarter-note phase from `plugphasor~` on a separate analysis channel. The common sample clock keeps message scheduling jitter out of the measured beat timing. Two filtered energy envelopes emphasize kick transients and mid-band onsets. The tempo estimator combines normalized autocorrelation at several beat multiples with a multi-beat onset regression. It selects a candidate in the chosen BPM range, applies confidence and stability requirements, then gradually incorporates nearby tempo changes.
+A rolling audio buffer captures both incoming stereo channels and Live's sample-accurate quarter-note phase from `plugphasor~` on a separate analysis channel. The common sample clock keeps message scheduling jitter out of the measured beat timing. Two filtered energy envelopes emphasize kick transients and mid-band onsets. A gain-tolerant bass-to-mid energy ratio builds a kick-like onset envelope whose recent strength and autocorrelation must support candidates in Kick mode. The tempo estimator combines normalized autocorrelation at several beat multiples with a multi-beat onset regression. It selects a candidate in the chosen BPM range, applies confidence and stability requirements, then gradually incorporates nearby tempo changes.
 
-The device writes `Song.tempo` through the Max for Live API and observes its actual value, transport state and native tempo-follower state. The same tempo writer applies the detected base tempo and any bounded phase correction. It holds writes when the native follower is active.
+The device writes `Song.tempo` through the Max for Live API and observes its actual value, transport state and native tempo-follower state. The same tempo writer applies the detected base tempo and any bounded phase correction. Loopback calibration compares several consistent measured reference-click arrivals with that same sampled transport clock and stores the opposite signed timing offset as Phase trim. It holds writes when the native follower is active.
 
 ### References
 
@@ -84,6 +113,6 @@ python3 scripts/build.py --check
 node tests/validate.js
 ```
 
-The tests generate stereo electronic drum/bass fixtures from 95 to 174 BPM, including noise, missing kicks, kick-offbeat conflicts, a change between tempos, continuous pitch drift, and uneven snapshots of a circular audio buffer. They check accurate convergence, uncertainty handling, Hold/Follow and competing tempo sources. Closed-loop simulations also integrate Live’s commanded tempo into a host beat clock, verifying phase correction in both directions, release on state changes, and capture of the stereo and phase channels through the circular buffer. No recorded music is included in the repository.
+The tests generate stereo electronic drum/bass fixtures from 95 to 174 BPM, including noise, missing kicks, kick-offbeat conflicts, a change between tempos, continuous pitch drift, and uneven snapshots of a circular audio buffer. They check accurate convergence, uncertainty handling, Hold/Follow and competing tempo sources. Closed-loop simulations also integrate Live’s commanded tempo into a host beat clock, verifying phase correction in both directions, release on state changes, and capture of the stereo and phase channels through the circular buffer. The tests also cover a kickless breakdown and misleading buildup percussion, a true tempo change, and delayed reference-click calibration, including its cancellation, timeout, and transport/tempo-change guards. No recorded music is included in the repository.
 
 Tempo estimation has been evaluated on synthetic audio and locally available music with existing BPM analysis metadata. The phase controller has been evaluated in closed-loop simulations. Manual testing with the intended live mixer/vinyl source is needed for performance qualification.

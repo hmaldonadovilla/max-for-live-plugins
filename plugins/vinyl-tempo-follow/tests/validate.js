@@ -59,7 +59,9 @@ function render({duration, rate, tempo, callbacks, style = 'four', gain = 1, mis
         const sk = t - secondaryKickTime;
         overlay = sk < 0.35 ? secondary.level * Math.exp(-sk * 18) * Math.sin(2 * Math.PI * (53 * sk + (102 / 36) * (1 - Math.exp(-36 * sk)))) : 0;
       }
-      const mono = kick + kickClick + bass + snare + hats + rumble + crackle + overlay;
+      const percussion = k < 0.15 ? (0.25 * oscillator(beat % 2 ? 180 : 380, k) + 0.15 * noise) * Math.exp(-k * 45) : 0;
+      const drums = style === 'ambient' ? 0 : style === 'percussion' ? percussion + hats : kick + kickClick + bass + snare + hats;
+      const mono = drums + rumble + crackle + overlay;
       left[i] = gain * (mono + pad + 0.02 * oscillator(261.6, t));
       right[i] = gain * (mono + pad * 0.6 - 0.025 * oscillator(261.6, t));
     }
@@ -73,8 +75,8 @@ function makeEngine(rate, bounds, preferred, focus = 0) {
   let tracker = new context.TempoFollower(bpm => { masterWrites.push(bpm); tracker.setMaster(bpm); });
   tracker.setMaster(preferred);
   let history;
-  const extractor = new context.EnvelopeExtractor(rate, (low, mid, rms) => {
-    history.push(low, mid, rms);
+  const extractor = new context.EnvelopeExtractor(rate, (low, mid, rms, phase, kick) => {
+    history.push(low, mid, rms, phase, kick);
     frames++;
     if (frames % Math.round(extractor.frameRate * 0.65) === 0) {
       const result = context.estimateTempo(history.ordered(), extractor.frameRate, bounds,
@@ -127,6 +129,28 @@ const oldWrites = drift.masterWrites.length;
 for(let i=0;i<5*44100;i+=2048){const zero = new Float32Array(2048); drift.extractor.process(zero,zero);}
 assert.equal(drift.tracker.fresh,false);
 assert(drift.masterWrites.length-oldWrites <= 2, 'Silence should stop tempo writes');
+
+// A kickless breakdown followed by regular, misleading percussion must not
+// undo the stable record tempo when Kick focus is selected.
+const breakdown = makeEngine(48000,[105,155],128);
+breakdown.tracker.setEnabled(true);
+const feedBreakdown = (seconds, tempo, style) => render({duration:seconds,rate:48000,tempo,style,
+  callbacks:(l,r)=>breakdown.extractor.process(l,r)});
+feedBreakdown(16,128);
+const priorTempo=breakdown.tracker.masterBpm;
+feedBreakdown(6,128,'ambient');
+const breakdownWrites=breakdown.masterWrites.length;
+feedBreakdown(16,112,'percussion');
+console.log(`Kickless buildup: ${priorTempo.toFixed(1)} -> ${breakdown.tracker.masterBpm.toFixed(1)} BPM`);
+assert(Math.abs(breakdown.tracker.masterBpm-priorTempo)<0.4,'Kick focus must hold through misleading percussion');
+assert(breakdown.masterWrites.slice(breakdownWrites).every(bpm=>Math.abs(bpm-priorTempo)<0.4),'No incorrect tempo may be written during the buildup');
+feedBreakdown(16,128);
+assert(breakdown.tracker.fresh,'Kick focus must reacquire when the kick returns');
+assert(Math.abs(breakdown.tracker.masterBpm-128)<0.4);
+const percussionBalanced = makeEngine(48000,[105,155],128,1);
+percussionBalanced.tracker.setEnabled(true);
+render({duration:16,rate:48000,tempo:112,style:'percussion',callbacks:(l,r)=>percussionBalanced.extractor.process(l,r)});
+assert(Math.abs(percussionBalanced.tracker.masterBpm-112)<0.4,'Balanced mode should still follow an intelligible non-kick pulse');
 
 // Uncorrelated audio and a quiet input should never lock a tempo.
 const noisy = makeEngine(48000,[105,155],126);
@@ -206,8 +230,8 @@ function runPhaseSimulation(offset, tempo = 128.35, rate = 48000, trimMs = 0) {
   tracker.setPlaying(true);
   tracker.setPhaseEnabled(true);
   let phaseHistory;
-  const extractor = new context.EnvelopeExtractor(rate, (low, mid, rms, phase) => {
-    phaseHistory.push(low, mid, rms, phase);
+  const extractor = new context.EnvelopeExtractor(rate, (low, mid, rms, phase, kick) => {
+    phaseHistory.push(low, mid, rms, phase, kick);
     frames++;
     if (frames % Math.round(extractor.frameRate * 0.6) !== 0) return;
     const window = phaseHistory.ordered();
@@ -308,3 +332,64 @@ render({duration:30,rate:48000,tempo:125,callbacks:(l,r)=>{
 assert(ringNudges.some(b=>b<124.4),'Three-channel circular buffer must produce a negative phase nudge');
 assert(Math.abs(context.follower.phaseResult.error)<0.075,'Three-channel circular buffer beat phase must converge');
 console.log(`Circular audio + Live phase buffer: ${Math.round(context.follower.phaseResult.milliseconds)} ms residual — PASS`);
+
+// A clean click played once per host beat and captured through a delayed
+// mixer return. Accent the downbeat and use differing click frequencies.
+function renderLoopback({rate=48000,bpm=120,delay=50,duration=17,silent=false,callbacks}) {
+  const period=60/bpm;
+  for(let start=0;start<duration*rate;start+=2048){
+    const count=Math.min(2048,duration*rate-start);
+    const audio=new Float32Array(count),phase=new Float32Array(count);
+    for(let i=0;i<count;i++){
+      const t=(start+i)/rate, adjusted=t-delay/1000;
+      const beat=Math.floor(adjusted/period), age=adjusted-beat*period;
+      phase[i]=context.wrapUnit(t/period);
+      if(!silent && adjusted>=0 && age<0.035){
+        audio[i]=(beat%4===0?0.65:0.4)*oscillator(beat%4===0?1600:1000,age)*Math.exp(-age*160);
+      }
+    }
+    callbacks(audio,audio,phase);
+  }
+}
+function simulateCalibration(delay,silent=false) {
+  const cal=new context.LatencyCalibration(120);
+  let outcome=null, frames=0;
+  let window;
+  const ex=new context.EnvelopeExtractor(48000,(l,m,r,p,k)=>{
+    window.push(l,m,r,p,k);
+    if(++frames % Math.round(ex.frameRate*0.6)===0 && !outcome) outcome=cal.update(window.ordered(),ex.frameRate,0.6);
+  });
+  window=new context.EnvelopeHistory(ex.frameRate);
+  renderLoopback({delay,silent,callbacks:(l,r,p)=>ex.process(l,r,p)});
+  return outcome;
+}
+for(const delay of [0,50,95]){
+  const result=simulateCalibration(delay);
+  console.log(`Loopback delay ${delay} ms: calibrated trim ${result?.trim} ms`);
+  assert.equal(typeof result?.trim,'number','A stable delayed reference click must calibrate');
+  assert(Math.abs(result.trim+delay)<12,'Calibrated trim must compensate for the measured path');
+}
+const noReturn=simulateCalibration(0,true);
+assert.equal(noReturn?.message,'No stable return click');
+const outOfRange=simulateCalibration(170);
+assert.equal(outOfRange?.message,'Return delay out of range');
+
+// The Max message entry points must reject calibration in Follow and preserve
+// the existing trim if the measurement is cancelled or transport stops.
+context.follow(1);context.calibrate();assert.equal(context.calibration,null);
+context.follow(0);context.master(120);context.playing(1);context.phasetrim(-42);
+context.calibrate();assert(context.calibration);context.calibrate();assert.equal(context.calibration,null);assert.equal(context.phaseTrimMs,-42);
+context.calibrate();context.playing(0);assert.equal(context.calibration,null);assert.equal(context.phaseTrimMs,-42);
+context.playing(1);context.calibrate();context.master(125);assert.equal(context.calibration,null);assert.equal(context.phaseTrimMs,-42);
+context.master(120);context.calibrate();
+const calOutputs=[], calTempoWrites=[];
+context.outlet=(...args)=>{if(args[0]===6)calOutputs.push(args[1]);if(args[0]===0)calTempoWrites.push(args[1]);};
+// Exercise calibration on the same captured stereo and clock signals used by
+// the deployed device. The result is sent to its stored trim parameter.
+renderLoopback({delay:50,callbacks:(l,r,p)=>context.extractor.process(l,r,p)});
+assert.equal(context.calibration,null);
+assert.equal(calOutputs.length,1);
+assert(Math.abs(calOutputs[0]+50)<12);
+assert.equal(context.phaseTrimMs,calOutputs[0]);
+assert.equal(calTempoWrites.length,0,'Calibration must never write the master tempo');
+console.log('Loopback parameter update, cancellation, timeout, transport and tempo-change guards: PASS');
