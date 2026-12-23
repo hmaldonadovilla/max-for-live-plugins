@@ -1,10 +1,10 @@
 /* SPDX-License-Identifier: MIT — Copyright (c) 2026 Hector Maldonado */
 /* Vinyl Tempo Follow — Max 8 / Live 11. Sample-clock-based tempo estimation. */
 inlets = 1;
-outlets = 4;
+outlets = 6;
 autowatch = 0;
 
-var BUFFER_NAME = "vinyl-tempo-follow-audio-v1";
+var BUFFER_NAME = "vinyl-tempo-follow-audio-v2";
 var RANGES = [[105, 195], [105, 155], [140, 195], [80, 120], [80, 195]];
 var MIN_SECONDS = 5;
 var WINDOW_SECONDS = 12;
@@ -14,6 +14,10 @@ var CONFIRMATIONS = 3;
 var CLOSE_BPM = 1.8;
 var MIN_CORRELATION = 0.24;
 var MIN_MARGIN = 0.025;
+var MAX_NUDGE_BPM = 3.0;
+var PHASE_DEADBAND = 0.015;
+var PHASE_GAIN = 21;
+var NUDGE_SLEW = 0.9;
 
 function clamp(value, minimum, maximum) {
     return Math.max(minimum, Math.min(maximum, value));
@@ -46,7 +50,7 @@ function EnvelopeExtractor(rate, emit) {
     this.historyIndex = 0;
 }
 
-EnvelopeExtractor.prototype.process = function(left, right) {
+EnvelopeExtractor.prototype.process = function(left, right, phase) {
     var n = Math.min(left.length, right.length);
     var rumbleL = this.rumbleL, rumbleR = this.rumbleR;
     var bassL = this.bassL, bassR = this.bassR;
@@ -73,7 +77,7 @@ EnvelopeExtractor.prototype.process = function(left, right) {
             var lowRms = Math.sqrt(lowEnergy / (2 * count));
             var midRms = Math.sqrt(midEnergy / (2 * count));
             var fullRms = Math.sqrt(fullEnergy / (2 * count));
-            this.pushEnvelope(lowRms, midRms, fullRms);
+            this.pushEnvelope(lowRms, midRms, fullRms, phase ? phase[i] : null);
             lowEnergy = midEnergy = fullEnergy = 0;
             count = 0;
         }
@@ -92,7 +96,7 @@ EnvelopeExtractor.prototype.process = function(left, right) {
     this.samples = count;
 };
 
-EnvelopeExtractor.prototype.pushEnvelope = function(low, mid, rms) {
+EnvelopeExtractor.prototype.pushEnvelope = function(low, mid, rms, phase) {
     // Log compression reduces differences between records and recording levels.
     var lo = Math.log(1 + 32 * low), hi = Math.log(1 + 32 * mid);
     var index = this.historyIndex % this.fluxDelay;
@@ -101,7 +105,7 @@ EnvelopeExtractor.prototype.pushEnvelope = function(low, mid, rms) {
     this.midHistory[index] = hi;
     this.historyIndex++;
     if (oldLow === undefined) return;
-    this.emit(Math.max(0, lo - oldLow), Math.max(0, hi - oldMid), rms);
+    this.emit(Math.max(0, lo - oldLow), Math.max(0, hi - oldMid), rms, phase);
 };
 
 function EnvelopeHistory(rate) {
@@ -109,26 +113,29 @@ function EnvelopeHistory(rate) {
     this.low = [];
     this.mid = [];
     this.rms = [];
+    this.phase = [];
     this.position = 0;
     this.count = 0;
 }
 
-EnvelopeHistory.prototype.push = function(low, mid, rms) {
+EnvelopeHistory.prototype.push = function(low, mid, rms, phase) {
     this.low[this.position] = low;
     this.mid[this.position] = mid;
     this.rms[this.position] = rms;
+    this.phase[this.position] = phase;
     this.position = (this.position + 1) % this.capacity;
     this.count = Math.min(this.capacity, this.count + 1);
 };
 
 EnvelopeHistory.prototype.ordered = function() {
     if (this.count < this.capacity) {
-        return {low: this.low.slice(), mid: this.mid.slice(), rms: this.rms.slice()};
+        return {low: this.low.slice(), mid: this.mid.slice(), rms: this.rms.slice(), phase: this.phase.slice()};
     }
     return {
         low: this.low.slice(this.position).concat(this.low.slice(0, this.position)),
         mid: this.mid.slice(this.position).concat(this.mid.slice(0, this.position)),
-        rms: this.rms.slice(this.position).concat(this.rms.slice(0, this.position))
+        rms: this.rms.slice(this.position).concat(this.rms.slice(0, this.position)),
+        phase: this.phase.slice(this.position).concat(this.phase.slice(0, this.position))
     };
 };
 
@@ -177,10 +184,10 @@ function bestPeakNear(series, expected, radius) {
     return best + peakOffset(series[best - 1], series[best], series[best + 1]);
 }
 
-// Refine the period using the positions of actual onset peaks. The regression
-// spans multiple beats, reducing the effect of envelope quantization and wow/flutter.
-function refinePeriod(low, mid, lowWeight, period, rate) {
-    var n = Math.min(low.length, Math.round(7.5 * rate));
+// Fit the beat grid using positions of actual onset peaks. Both the tempo
+// refinement and phase controller use this fit.
+function fitBeatGrid(low, mid, lowWeight, period, rate, seconds) {
+    var n = Math.min(low.length, Math.round(seconds * rate));
     var lo = low.slice(-n), hi = mid.slice(-n);
     var loStats = moments(lo), hiStats = moments(hi);
     var combined = [], sum = 0, sine = 0, cosine = 0;
@@ -193,7 +200,8 @@ function refinePeriod(low, mid, lowWeight, period, rate) {
         sine += x * Math.sin(i * step);
         cosine += x * Math.cos(i * step);
     }
-    if (sum < 1 || Math.sqrt(sine * sine + cosine * cosine) / sum < 0.20) return period;
+    var concentration = sum > 0 ? Math.sqrt(sine * sine + cosine * cosine) / sum : 0;
+    if (sum < 1 || concentration < 0.20) return null;
     var phase = Math.atan2(sine, cosine) / step;
     if (phase < 0) phase += period;
     var radius = Math.max(2, Math.round(period * 0.12));
@@ -210,7 +218,7 @@ function refinePeriod(low, mid, lowWeight, period, rate) {
         var offset = peakOffset(combined[peak - 1], combined[peak], combined[peak + 1]);
         points.push({beat: beat, location: peak + offset});
     }
-    if (points.length < 6) return period;
+    if (points.length < 6) return null;
     var xMean = 0, yMean = 0;
     for (var k = 0; k < points.length; k++) {
         xMean += points[k].beat / points.length;
@@ -222,16 +230,81 @@ function refinePeriod(low, mid, lowWeight, period, rate) {
         cov += difference * (points[p].location - yMean);
         variance += difference * difference;
     }
-    if (variance <= 0) return period;
+    if (variance <= 0) return null;
     var slope = cov / variance;
     var residual = 0;
     for (var q = 0; q < points.length; q++) {
         var error = points[q].location - yMean - slope * (points[q].beat - xMean);
         residual += error * error;
     }
-    if (Math.sqrt(residual / points.length) > 0.065 * period || Math.abs(slope - period) > 0.018 * period) return period;
-    return 0.25 * period + 0.75 * slope;
+    var deviation = Math.sqrt(residual / points.length);
+    if (deviation > 0.065 * period || Math.abs(slope - period) > 0.018 * period) return null;
+    return {
+        origin: yMean - slope * xMean,
+        period: slope,
+        concentration: concentration,
+        residual: deviation,
+        length: n,
+        lastOnset: points[points.length - 1].location
+    };
 }
+
+function refinePeriod(low, mid, lowWeight, period, rate) {
+    var grid = fitBeatGrid(low, mid, lowWeight, period, rate, 7.5);
+    return grid ? 0.25 * period + 0.75 * grid.period : period;
+}
+
+function wrapUnit(value) { return ((value % 1) + 1) % 1; }
+function wrapSigned(value) { return wrapUnit(value + 0.5) - 0.5; }
+
+// plugphasor~ is sampled in the very same buffer as the incoming stereo audio.
+// A phase error is positive when Live has already advanced past the record's beat.
+function estimatePhase(history, rate, bpm, focus, trimMs) {
+    if (!history.phase || history.phase.length !== history.low.length || !hasRecentPulse(history, rate)) return null;
+    if (!isFinite(bpm) || bpm <= 0) return null;
+    var period = 60 * rate / bpm;
+    var phaseWindow = history.phase.slice(-Math.round(0.35 * rate));
+    if (phaseWindow.length < 4) return null;
+    // Reject a stopped or discontinuous host clock (e.g. transport jump or missing signal).
+    var advance = 0;
+    for (var i = 1; i < phaseWindow.length; i++) {
+        if (phaseWindow[i] === null || phaseWindow[i - 1] === null || !isFinite(phaseWindow[i]) || !isFinite(phaseWindow[i - 1])) return null;
+        var increment = wrapSigned(phaseWindow[i] - phaseWindow[i - 1]);
+        if (increment < -0.015 || increment > 0.08) return null;
+        advance += increment;
+    }
+    if (advance < 0.10) return null;
+    var lowStats = moments(history.low), midStats = moments(history.mid);
+    var lowWeight = focus === 1 ? 0.65 : 0.90;
+    if (lowStats.deviation < 0.012 && midStats.deviation > lowStats.deviation * 2) lowWeight = 0.20;
+    var grid = fitBeatGrid(history.low, history.mid, lowWeight, period, rate, 6);
+    if (!grid || grid.residual > 0.05 * period) return null;
+    var lastFrame = grid.length - 1;
+    if (lastFrame - grid.lastOnset > 1.65 * grid.period) return null;
+    var externalPhase = wrapUnit((lastFrame - grid.origin) / grid.period);
+    var livePhase = phaseWindow[phaseWindow.length - 1];
+    // Positive trim requests that the Live beat occur later than the measured input beat.
+    var error = wrapSigned(livePhase - externalPhase + trimMs * bpm / 60000);
+    return {error: error, milliseconds: error * 60000 / bpm, quality: grid.concentration};
+}
+
+function PhaseController() {
+    this.correction = 0;
+}
+
+PhaseController.prototype.reset = function() { this.correction = 0; };
+PhaseController.prototype.update = function(error) {
+    if (!isFinite(error)) { this.reset(); return 0; }
+    // At the half-beat boundary either direction is equivalent; retain the
+    // existing nudge direction until the error leaves that ambiguous boundary.
+    if (Math.abs(error) > 0.44 && Math.abs(this.correction) > 0.1) {
+        error = this.correction > 0 ? -Math.abs(error) : Math.abs(error);
+    }
+    var desired = Math.abs(error) <= PHASE_DEADBAND ? 0 : clamp(-PHASE_GAIN * error, -MAX_NUDGE_BPM, MAX_NUDGE_BPM);
+    this.correction += clamp(desired - this.correction, -NUDGE_SLEW, NUDGE_SLEW);
+    if (Math.abs(this.correction) < 0.05) this.correction = 0;
+    return this.correction;
+};
 
 function hasRecentPulse(history, rate) {
     var recent = Math.round(1.8 * rate);
@@ -305,19 +378,47 @@ function TempoFollower(emit) {
     this.emit = emit;
     this.enabled = false;
     this.nativeActive = false;
+    this.deviceActive = true;
+    this.playing = false;
+    this.phaseEnabled = false;
     this.masterBpm = null;
     this.locked = null;
     this.candidate = null;
     this.pending = 0;
     this.fresh = false;
     this.previousWrite = null;
+    this.lastCommand = null;
+    this.masterBeforeCommand = null;
+    this.commandedCorrection = 0;
+    this.phase = new PhaseController();
+    this.phaseResult = null;
     this.status = "Waiting for audio";
 }
 
 TempoFollower.prototype.setEnabled = function(value) {
+    if (!value) this.clearPhase(true);
     this.enabled = Boolean(value);
     this.previousWrite = null;
     if (this.enabled && this.fresh && this.locked !== null) this.write();
+};
+
+TempoFollower.prototype.setDeviceActive = function(active) {
+    if (!active) this.clearPhase(true);
+    this.deviceActive = Boolean(active);
+    this.fresh = false;
+};
+
+TempoFollower.prototype.setPlaying = function(value) {
+    this.playing = Boolean(value);
+    if (!this.playing) {
+        this.clearPhase(true);
+        this.phaseResult = null;
+    }
+};
+
+TempoFollower.prototype.setPhaseEnabled = function(value) {
+    if (!value) this.clearPhase(true);
+    this.phaseEnabled = Boolean(value);
 };
 
 TempoFollower.prototype.setMaster = function(value) {
@@ -331,9 +432,37 @@ TempoFollower.prototype.setMaster = function(value) {
 TempoFollower.prototype.setNativeActive = function(active) {
     this.nativeActive = Boolean(active);
     this.previousWrite = null;
+    if (this.nativeActive) this.clearPhase(false);
+};
+
+TempoFollower.prototype.sendTempo = function(bpm, correction) {
+    this.lastCommand = bpm;
+    this.masterBeforeCommand = this.masterBpm;
+    this.commandedCorrection = correction;
+    this.previousWrite = bpm;
+    this.emit(bpm);
+};
+
+TempoFollower.prototype.clearPhase = function(restore) {
+    this.phase.reset();
+    // Restore the detected base tempo when our temporary nudge is still applied.
+    // Avoid overwriting a tempo supplied by another authority or a manual change.
+    if (restore && this.enabled && !this.nativeActive && this.locked !== null && this.masterBpm !== null
+        && Math.abs(this.commandedCorrection) >= 0.05 && this.lastCommand !== null) {
+        var base = Math.round(this.locked * 10) / 10;
+        var ownTempo = Math.abs(this.masterBpm - this.lastCommand) < 0.22;
+        var pendingTempo = this.previousWrite !== null && this.masterBeforeCommand !== null
+            && Math.abs(this.masterBpm - this.masterBeforeCommand) < 0.22;
+        if ((ownTempo || pendingTempo) && (Math.abs(this.masterBpm - base) >= 0.075 || this.previousWrite !== null)) {
+            this.sendTempo(base, 0);
+        }
+    }
+    this.commandedCorrection = 0;
 };
 
 TempoFollower.prototype.reacquire = function() {
+    this.clearPhase(true);
+    this.phaseResult = null;
     this.locked = null;
     this.candidate = null;
     this.pending = 0;
@@ -343,20 +472,21 @@ TempoFollower.prototype.reacquire = function() {
 };
 
 TempoFollower.prototype.write = function() {
-    if (!this.enabled || this.nativeActive || !this.fresh || this.locked === null || this.masterBpm === null) return;
-    var bpm = Math.round(this.locked * 10) / 10;
+    if (!this.enabled || !this.deviceActive || this.nativeActive || !this.fresh || this.locked === null || this.masterBpm === null) return;
+    var bpm = Math.round((this.locked + this.phase.correction) * 10) / 10;
     if (Math.abs(bpm - this.masterBpm) < 0.075) return;
     if (this.previousWrite !== null && Math.abs(bpm - this.previousWrite) < 0.075) {
         // An external tempo authority may be overriding the last write. Do not
         // repeatedly fight it at the same target tempo.
         return;
     }
-    this.previousWrite = bpm;
-    this.emit(bpm);
+    this.sendTempo(bpm, this.phase.correction);
 };
 
-TempoFollower.prototype.update = function(result) {
+TempoFollower.prototype.update = function(result, phaseResult) {
+    this.phaseResult = phaseResult || null;
     if (!result || !result.confident) {
+        this.clearPhase(true);
         this.candidate = null;
         this.pending = 0;
         this.fresh = false;
@@ -369,6 +499,7 @@ TempoFollower.prototype.update = function(result) {
     // Large changes need stronger evidence: an offbeat or triplet can otherwise
     // be mistaken for a different tempo during a quiet or ambiguous passage.
     if (largeChange && (result.confidence < 0.34 || result.margin < 0.055)) {
+        this.clearPhase(true);
         this.candidate = null;
         this.pending = 0;
         this.fresh = false;
@@ -384,6 +515,7 @@ TempoFollower.prototype.update = function(result) {
     } else {
         // A new record or an apparent octave jump must remain consistent before
         // changing Live's tempo. The previous master tempo holds during acquisition.
+        this.clearPhase(true);
         if (this.candidate !== null && Math.abs(bpm - this.candidate) <= 0.9) {
             this.candidate = (this.candidate * this.pending + bpm) / (this.pending + 1);
             this.pending++;
@@ -403,6 +535,12 @@ TempoFollower.prototype.update = function(result) {
             this.previousWrite = null;
         }
     }
+    if (this.fresh && this.enabled && this.deviceActive && this.phaseEnabled && this.playing && !this.nativeActive && phaseResult
+        && this.masterBpm !== null && Math.abs(this.masterBpm - this.locked) <= MAX_NUDGE_BPM + 0.5) {
+        this.phase.update(phaseResult.error);
+    } else {
+        this.clearPhase(true);
+    }
     this.write();
 };
 
@@ -420,6 +558,9 @@ var latestResult = null;
 var lastDetected = "";
 var lastMaster = "";
 var lastStatus = "";
+var lastPhase = "";
+var lastNudge = "";
+var phaseTrimMs = 0;
 var follower = new TempoFollower(function(bpm) { outlet(0, bpm); });
 
 function showDetected() {
@@ -435,9 +576,9 @@ function showMaster() {
 }
 
 function showStatus() {
-    var text = follower.nativeActive && follower.enabled ? "Disable Live's built-in Follow"
+    var text = !follower.deviceActive ? "Device off" : follower.nativeActive && follower.enabled ? "Disable Live's built-in Follow"
         : follower.status;
-    if (follower.fresh && !follower.nativeActive) {
+    if (follower.fresh && follower.deviceActive && !follower.nativeActive) {
         text = (follower.enabled ? "Following" : "Hold / detected") + " | "
             + Math.round((latestResult ? latestResult.confidence : 0) * 100) + "% confidence";
         if (follower.enabled && follower.previousWrite !== null && follower.masterBpm !== null
@@ -448,16 +589,33 @@ function showStatus() {
     if (text !== lastStatus) { outlet(3, "set", text); lastStatus = text; }
 }
 
-function onEnvelope(low, mid, rms) {
-    history.push(low, mid, rms);
+function showPhase() {
+    var reading = follower.phaseResult;
+    var text = !follower.playing ? "Start Live transport" : !reading || !follower.fresh ? "Finding beat phase" :
+        (reading.milliseconds >= 0 ? "+" : "") + Math.round(reading.milliseconds) + " ms";
+    var nudge = !follower.deviceActive ? "Device off" : !follower.phaseEnabled ? "Phase Sync off" : !follower.enabled ? "Enable Follow to sync" :
+        follower.nativeActive ? "Disable Live's Follow" : !follower.playing ? "Transport stopped" :
+        !reading || !follower.fresh ? "Waiting for stable beats" :
+        Math.abs(follower.phase.correction) >= 0.05 ? "Nudge " + (follower.phase.correction > 0 ? "+" : "") + follower.phase.correction.toFixed(1) + " BPM" :
+        Math.abs(reading.error) <= PHASE_DEADBAND ? "Aligned" : "Waiting to nudge";
+    if (text !== lastPhase) { outlet(4, "set", text); lastPhase = text; }
+    if (nudge !== lastNudge) { outlet(5, "set", nudge); lastNudge = nudge; }
+}
+
+function onEnvelope(low, mid, rms, phase) {
+    history.push(low, mid, rms, phase);
     framesSinceEstimate++;
     if (framesSinceEstimate < ESTIMATE_INTERVAL * extractor.frameRate) return;
     framesSinceEstimate = 0;
     var reference = follower.locked !== null ? follower.locked : follower.masterBpm;
-    latestResult = estimateTempo(history.ordered(), extractor.frameRate, RANGES[selectedRange], reference, selectedFocus);
-    follower.update(latestResult);
+    var window = history.ordered();
+    latestResult = estimateTempo(window, extractor.frameRate, RANGES[selectedRange], reference, selectedFocus);
+    var result = follower.playing && latestResult && latestResult.confident ?
+        estimatePhase(window, extractor.frameRate, latestResult.bpm, selectedFocus, phaseTrimMs) : null;
+    follower.update(latestResult, result);
     showDetected();
     showStatus();
+    showPhase();
 }
 
 function resetAnalysis() {
@@ -468,6 +626,7 @@ function resetAnalysis() {
     follower.reacquire();
     showDetected();
     showStatus();
+    showPhase();
 }
 
 function samplerate(value) {
@@ -517,14 +676,24 @@ function msg_float(phase) {
     }
     var left = readPart(1, previousRead, count, total);
     var right = readPart(2, previousRead, count, total);
+    var livePhase = audioBuffer.channelcount() >= 3 ? readPart(3, previousRead, count, total) : null;
     previousRead = end;
-    if (left.length !== count || right.length !== count) { resetAnalysis(); return; }
-    extractor.process(left, right);
+    if (left.length !== count || right.length !== count || (livePhase && livePhase.length !== count)) { resetAnalysis(); return; }
+    extractor.process(left, right, livePhase);
 }
 
-function follow(value) { follower.setEnabled(value); showStatus(); }
+function follow(value) { follower.setEnabled(value); showStatus(); showPhase(); }
 function master(value) { follower.setMaster(value); showMaster(); showStatus(); }
-function nativefollower(value) { follower.setNativeActive(value); showStatus(); }
+function nativefollower(value) { follower.setNativeActive(value); showStatus(); showPhase(); }
+function playing(value) { follower.setPlaying(value); showPhase(); }
+function deviceactive(value) {
+    var active = Boolean(value);
+    if (active === follower.deviceActive) return;
+    follower.setDeviceActive(active);
+    resetAnalysis();
+}
+function phasesync(value) { follower.setPhaseEnabled(value); showPhase(); }
+function phasetrim(value) { phaseTrimMs = clamp(value, -150, 150); follower.clearPhase(true); follower.phaseResult = null; showPhase(); }
 function range(value) { selectedRange = clamp(Math.round(value), 0, RANGES.length - 1); resetAnalysis(); }
 function focus(value) { selectedFocus = value ? 1 : 0; resetAnalysis(); }
 function rescan() { resetAnalysis(); }

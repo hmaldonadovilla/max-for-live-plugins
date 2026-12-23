@@ -165,7 +165,7 @@ console.log('Hold/follow, competing native follower, uncertain estimates, stable
 const bufferLength = 48000 * 4;
 const ringLeft = new Float32Array(bufferLength), ringRight = new Float32Array(bufferLength);
 context.Buffer = function(name) {
-  assert.equal(name,'vinyl-tempo-follow-audio-v1');
+  assert.equal(name,'vinyl-tempo-follow-audio-v2');
   this.framecount=()=>bufferLength;
   this.channelcount=()=>2;
   this.peek=(channel,start,count)=>Array.from((channel===1?ringLeft:ringRight).subarray(start,start+count));
@@ -190,3 +190,121 @@ render({duration:17,rate:48000,tempo:128.35,callbacks:(l,r)=>{
 assert(outputTempo.length>0,'Audio buffer entry point must emit an actual tempo');
 assert(Math.abs(outputTempo.at(-1)-128.35)<0.4,'Ring-buffer timing must preserve tempo through wrap and snapshot jitter');
 console.log(`Circular audio buffer and automatic master BPM output: ${outputTempo.at(-1)} BPM — PASS`);
+
+// Closed-loop beat-phase simulation. The audio fixture delivers a quarter-note
+// kick. The host phasor integrates actual commanded Live BPM, including nudges.
+function runPhaseSimulation(offset, tempo = 128.35, rate = 48000, trimMs = 0) {
+  let hostBeat = offset, hostBpm = tempo, frames = 0;
+  const readings = [], commands = [];
+  let tracker = new context.TempoFollower(bpm => {
+    commands.push({bpm, correction: tracker.phase.correction, time: frames / extractor.frameRate});
+    hostBpm = bpm;
+    tracker.setMaster(bpm);
+  });
+  tracker.setMaster(hostBpm);
+  tracker.setEnabled(true);
+  tracker.setPlaying(true);
+  tracker.setPhaseEnabled(true);
+  let phaseHistory;
+  const extractor = new context.EnvelopeExtractor(rate, (low, mid, rms, phase) => {
+    phaseHistory.push(low, mid, rms, phase);
+    frames++;
+    if (frames % Math.round(extractor.frameRate * 0.6) !== 0) return;
+    const window = phaseHistory.ordered();
+    const result = context.estimateTempo(window, extractor.frameRate, [105,195], tracker.locked ?? hostBpm, 0);
+    const phaseResult = result?.confident ? context.estimatePhase(window, extractor.frameRate, result.bpm, 0, trimMs) : null;
+    tracker.update(result, phaseResult);
+    readings.push({time: frames / extractor.frameRate, error: phaseResult?.error, estimated: result?.bpm,
+      correction: tracker.phase.correction, master: hostBpm, locked: tracker.locked});
+  });
+  phaseHistory = new context.EnvelopeHistory(extractor.frameRate);
+  render({duration: 32, rate, tempo, callbacks: (left,right) => {
+    const phase = new Float32Array(left.length);
+    for (let i=0;i<phase.length;i++) {
+      hostBeat += hostBpm/(60*rate);
+      phase[i] = ((hostBeat % 1) + 1) % 1;
+    }
+    extractor.process(left,right,phase);
+  }});
+  const firstNudge = commands.find(c=>Math.abs(c.correction)>0.1);
+  const last = readings.at(-1);
+  console.log(`Phase ${offset>0?'ahead':'behind'} ${offset.toFixed(2)} beats: first nudge ${firstNudge?.correction.toFixed(2)} BPM, residual ${(last.error*60000/tempo).toFixed(1)} ms`);
+  assert(firstNudge, 'Phase sync never nudged');
+  assert(Math.sign(firstNudge.correction)===-Math.sign(offset), 'Wrong direction for phase nudge');
+  assert(Math.abs(last.error)<0.075, 'Phase error did not converge');
+  const actualError = context.wrapSigned(hostBeat - 32 * tempo / 60 + trimMs * tempo / 60000);
+  assert(Math.abs(actualError)<0.075, 'Actual host beat did not align to the rendered kick');
+  assert(Math.abs(last.master-tempo)<1, 'Expected Live master tempo to return near record tempo');
+  assert(commands.every(command=>Math.abs(command.correction)<=3.001), 'Nudges must stay within +/-3 BPM');
+  return {tracker, commands, last, hostBpm:()=>hostBpm};
+}
+runPhaseSimulation(0.31);
+runPhaseSimulation(-0.27);
+runPhaseSimulation(0.20, 148.2, 44100, 50);
+
+// Stopping, holding, bypassing native follower conflicts and disabling phase
+// sync must remove a currently applied correction rather than leave a tempo bias.
+function checkRelease(action) {
+  const writes=[];
+  let tracker=new context.TempoFollower(bpm=>{writes.push(bpm);tracker.setMaster(bpm);});
+  tracker.setMaster(128);
+  tracker.setEnabled(true);tracker.setPlaying(true);tracker.setPhaseEnabled(true);
+  const tempo={bpm:128,confident:true,confidence:0.9,margin:0.2};
+  for(let i=0;i<6;i++)tracker.update(tempo,{error:0.2,milliseconds:93.75,quality:0.8});
+  assert(tracker.masterBpm<127.5,'Expected downward nudge before release');
+  action(tracker);
+  assert.equal(tracker.phase.correction,0,'Phase offset must reset');
+  assert.equal(writes.at(-1),128,'Last emitted BPM must restore the base tempo');
+}
+checkRelease(t=>t.setPhaseEnabled(false));
+checkRelease(t=>t.setEnabled(false));
+checkRelease(t=>t.setPlaying(false));
+checkRelease(t=>t.setDeviceActive(false));
+checkRelease(t=>t.update(null));
+checkRelease(t=>t.reacquire());
+console.log('Phase correction release on Hold/Phase Off/transport stop/device bypass/uncertain audio/rescan: PASS');
+
+// The observer may still report the preceding tempo when phase sync is switched off.
+const asyncWrites = [];
+const asyncTracker = new context.TempoFollower(bpm=>asyncWrites.push(bpm));
+asyncTracker.setMaster(128);
+asyncTracker.setEnabled(true); asyncTracker.setPlaying(true); asyncTracker.setPhaseEnabled(true);
+for(let i=0;i<4;i++){
+  asyncTracker.update(stable(128),{error:0.2,milliseconds:93.75,quality:0.8});
+  if(i<3 && asyncWrites.length) asyncTracker.setMaster(asyncWrites.at(-1));
+}
+assert(asyncWrites.at(-1)<asyncTracker.masterBpm-0.7,'Expected an unacknowledged second nudge');
+asyncTracker.setPhaseEnabled(false);
+assert.equal(asyncWrites.at(-1),128,'Releasing must restore base before an outstanding nudge is acknowledged');
+
+
+// A stopped or missing plugphasor~ clock must never produce a phase estimate.
+const flatHistory = new context.EnvelopeHistory(200);
+for(let i=0;i<1400;i++){const hit = i%94<2?0.5:0.001;flatHistory.push(hit,hit,0.1,0);}
+assert.equal(context.estimatePhase(flatHistory.ordered(),200,128,0,0),null);
+
+// Validate phase measurement through the same circular buffer API as deployed.
+const ringPhase = new Float32Array(bufferLength);
+context.Buffer=function(name){
+  assert.equal(name,'vinyl-tempo-follow-audio-v2');
+  this.framecount=()=>bufferLength;
+  this.channelcount=()=>3;
+  this.peek=(channel,start,count)=>Array.from((channel===1?ringLeft:channel===2?ringRight:ringPhase).subarray(start,start+count));
+};
+context.audioBuffer=null;context.previousRead=-1;context.previousFrameCount=-1;
+context.rescan();context.master(125);context.follow(1);context.playing(1);context.phasesync(1);
+context.outlet=previousOutlet;
+let ringHostBeat=0.23,ringHostTempo=125,ringNudges=[];
+context.outlet=(...args)=>{previousOutlet(...args);if(args[0]===0){ringHostTempo=args[1];ringNudges.push(args[1]);context.master(args[1]);}};
+writeHead=0;accumulated=0;nextSnapshot=5371;
+render({duration:30,rate:48000,tempo:125,callbacks:(l,r)=>{
+  for(let i=0;i<l.length;i++){
+    ringLeft[writeHead]=l[i];ringRight[writeHead]=r[i];
+    ringHostBeat+=ringHostTempo/(60*48000);ringPhase[writeHead]=((ringHostBeat%1)+1)%1;
+    writeHead=(writeHead+1)%bufferLength;
+    if(++accumulated>=nextSnapshot){context.msg_float(writeHead/bufferLength);accumulated=0;nextSnapshot=4181+(nextSnapshot*17)%2600;}
+  }
+}});
+assert(ringNudges.some(b=>b<124.4),'Three-channel circular buffer must produce a negative phase nudge');
+assert(Math.abs(context.follower.phaseResult.error)<0.075,'Three-channel circular buffer beat phase must converge');
+console.log(`Circular audio + Live phase buffer: ${Math.round(context.follower.phaseResult.milliseconds)} ms residual — PASS`);
