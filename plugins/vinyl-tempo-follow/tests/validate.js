@@ -124,11 +124,17 @@ console.log(`Tempo change/drift: ${first.locked.toFixed(2)} -> ${after.locked.to
 assert(Math.abs(first.locked - 126) < 0.5);
 assert(Math.abs(after.locked - 140) < 0.5);
 assert(Math.abs(final.locked - 141.2) < 0.65);
-// Silence eventually loses fresh evidence and never writes an invented tempo.
+// Allow the 1.8 s recent-pulse window and one evaluation interval to expire.
+const beforeSilence = drift.masterWrites.at(-1);
 const oldWrites = drift.masterWrites.length;
-for(let i=0;i<5*44100;i+=2048){const zero = new Float32Array(2048); drift.extractor.process(zero,zero);}
+const silence = new Float32Array(44100);
+for(let i=0;i<3;i++) drift.extractor.process(silence,silence);
 assert.equal(drift.tracker.fresh,false);
-assert(drift.masterWrites.length-oldWrites <= 2, 'Silence should stop tempo writes');
+assert(drift.masterWrites.slice(oldWrites).every(bpm=>Math.abs(bpm-beforeSilence)<0.2),
+  'Recent evidence may settle but must not invent a new tempo as audio fades');
+const settledWrites = drift.masterWrites.length;
+for(let i=0;i<2;i++) drift.extractor.process(silence,silence);
+assert.equal(drift.masterWrites.length,settledWrites,'Silence should stop tempo writes');
 
 // A performer can freeze the aligned BPM before a kickless breakdown, even
 // when the detector subsequently locks onto a different percussion pulse.
@@ -175,7 +181,7 @@ const stable = bpm => ({bpm,confident:true,confidence:0.9,margin:0.2});
 state.setMaster(122);
 state.update(stable(128)); state.update(stable(128.1)); state.update(stable(128));
 assert.equal(writes.length,0,'Hold must keep master unchanged');
-state.setEnabled(true); assert.equal(writes.at(-1),128);
+state.setEnabled(true); assert.equal(writes.at(-1),128.03);
 state.setEnabled(false); state.update(stable(129.4)); assert.equal(writes.length,1);
 state.setEnabled(true); assert(writes.length===2);
 state.setNativeActive(true); state.update(stable(129.2)); assert.equal(writes.length,2);
@@ -183,12 +189,28 @@ state.setNativeActive(false);
 state.update({bpm:160,confident:false}); assert.equal(writes.length,2);
 state.update(stable(138)); state.update(stable(138.05)); assert.equal(writes.length,2);
 state.update(stable(138.1)); state.update(stable(138.05)); state.update(stable(138.05));
-assert(Math.abs(writes.at(-1) - 138.05) < 0.051);
+assert.equal(writes.at(-1),138.05);
 const beforeOctave = writes.length;
 for(let i=0;i<10;i++) state.update({bpm:184,confident:true,confidence:0.25,margin:0.03});
 assert.equal(writes.length,beforeOctave,'A weak large tempo change must not change Live tempo');
 state.reacquire(); assert.equal(state.locked,null); assert.equal(state.fresh,false);
 console.log('Hold/follow, competing native follower, uncertain estimates, stable tempo changes and rescan: PASS');
+
+// Allow one-hundredth changes and tolerate the float representation returned by Live.
+const fineWrites = [];
+const fineTracker = new context.TempoFollower(bpm => fineWrites.push(bpm));
+fineTracker.setMaster(Math.fround(128.33));
+for(let i=0;i<3;i++) fineTracker.update(stable(128.34));
+fineTracker.setEnabled(true);
+assert.deepEqual(fineWrites,[128.34],'Follow should write a one-hundredth change on lock');
+fineTracker.setMaster(Math.fround(128.33));
+assert.equal(fineTracker.previousWrite,128.34,'The previous hundredth must not acknowledge the new target');
+fineTracker.update(stable(128.34));
+assert.equal(fineWrites.length,1,'An outstanding write should not repeat at the same target');
+fineTracker.setMaster(Math.fround(128.34));
+assert.equal(fineTracker.previousWrite,null,'Float feedback should acknowledge the target');
+fineTracker.update(stable(128.366));
+assert.deepEqual(fineWrites,[128.34,128.35],'Following must apply one-hundredth changes after lock');
 
 // Exercise the real Max entry point with a mock of the documented buffer API,
 // including ring wraps and uneven snapshot intervals.
@@ -219,6 +241,11 @@ render({duration:17,rate:48000,tempo:128.35,callbacks:(l,r)=>{
 }});
 assert(outputTempo.length>0,'Audio buffer entry point must emit an actual tempo');
 assert(Math.abs(outputTempo.at(-1)-128.35)<0.4,'Ring-buffer timing must preserve tempo through wrap and snapshot jitter');
+assert(outputTempo.some(bpm=>Math.round(bpm*100)%10!==0),'The Max entry point must emit hundredths');
+const detectedDisplay=messages.findLast(([out])=>out===1);
+const masterDisplay=messages.findLast(([out])=>out===2);
+assert.match(detectedDisplay[2],/^\d+\.\d{2} BPM$/);
+assert.equal(masterDisplay[2],`Live: ${outputTempo.at(-1).toFixed(2)} BPM`);
 console.log(`Circular audio buffer and automatic master BPM output: ${outputTempo.at(-1)} BPM — PASS`);
 
 // Closed-loop beat-phase simulation. The audio fixture delivers a quarter-note
@@ -277,14 +304,15 @@ runPhaseSimulation(0.20, 148.2, 44100, 50);
 function checkRelease(action) {
   const writes=[];
   let tracker=new context.TempoFollower(bpm=>{writes.push(bpm);tracker.setMaster(bpm);});
-  tracker.setMaster(128);
+  const base = 128.37;
+  tracker.setMaster(base);
   tracker.setEnabled(true);tracker.setPlaying(true);tracker.setPhaseEnabled(true);
-  const tempo={bpm:128,confident:true,confidence:0.9,margin:0.2};
+  const tempo=stable(base);
   for(let i=0;i<6;i++)tracker.update(tempo,{error:0.2,milliseconds:93.75,quality:0.8});
   assert(tracker.masterBpm<127.5,'Expected downward nudge before release');
   action(tracker);
   assert.equal(tracker.phase.correction,0,'Phase offset must reset');
-  assert.equal(writes.at(-1),128,'Last emitted BPM must restore the base tempo');
+  assert.equal(writes.at(-1),base,'Last emitted BPM must restore the base tempo to the hundredth');
 }
 checkRelease(t=>t.setPhaseEnabled(false));
 checkRelease(t=>{
@@ -300,17 +328,33 @@ console.log('Phase correction release on Hold/Phase Off/transport stop/device by
 
 // The observer may still report the preceding tempo when phase sync is switched off.
 const asyncWrites = [];
+const asyncBase = 128.37;
 const asyncTracker = new context.TempoFollower(bpm=>asyncWrites.push(bpm));
-asyncTracker.setMaster(128);
+asyncTracker.setMaster(asyncBase);
 asyncTracker.setEnabled(true); asyncTracker.setPlaying(true); asyncTracker.setPhaseEnabled(true);
 for(let i=0;i<4;i++){
-  asyncTracker.update(stable(128),{error:0.2,milliseconds:93.75,quality:0.8});
+  asyncTracker.update(stable(asyncBase),{error:0.2,milliseconds:93.75,quality:0.8});
   if(i<3 && asyncWrites.length) asyncTracker.setMaster(asyncWrites.at(-1));
 }
 assert(asyncWrites.at(-1)<asyncTracker.masterBpm-0.7,'Expected an unacknowledged second nudge');
 asyncTracker.setPhaseEnabled(false);
-assert.equal(asyncWrites.at(-1),128,'Releasing must restore base before an outstanding nudge is acknowledged');
+assert.equal(asyncWrites.at(-1),asyncBase,'Releasing must restore base before an outstanding nudge is acknowledged');
 
+
+// A manual hundredth change during an applied nudge belongs to the performer.
+const manualWrites = [];
+const manualTracker = new context.TempoFollower(bpm=>manualWrites.push(bpm));
+manualTracker.setMaster(asyncBase);
+manualTracker.setEnabled(true); manualTracker.setPlaying(true); manualTracker.setPhaseEnabled(true);
+for(let i=0;i<4;i++){
+  manualTracker.update(stable(asyncBase),{error:0.2,milliseconds:93.5,quality:0.8});
+  if(manualWrites.length) manualTracker.setMaster(Math.fround(manualWrites.at(-1)));
+}
+assert(manualWrites.at(-1)<asyncBase);
+manualTracker.setMaster(Math.fround(manualWrites.at(-1)+0.01));
+const beforeManualHold=manualWrites.length;
+manualTracker.setEnabled(false);
+assert.equal(manualWrites.length,beforeManualHold,'Hold should preserve an externally adjusted hundredth');
 
 // A stopped or missing plugphasor~ clock must never produce a phase estimate.
 const flatHistory = new context.EnvelopeHistory(200);

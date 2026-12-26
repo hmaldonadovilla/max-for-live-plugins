@@ -19,6 +19,12 @@ var PHASE_DEADBAND = 0.015;
 var PHASE_GAIN = 21;
 var NUDGE_SLEW = 0.9;
 var MAX_TRIM_MS = 150;
+var TEMPO_DECIMALS = 2;
+var TEMPO_MATCH = 0.005; // Half a tempo step, with room for float feedback from Live.
+
+function roundTempo(bpm) {
+    return Number(bpm.toFixed(TEMPO_DECIMALS));
+}
 
 function clamp(value, minimum, maximum) {
     return Math.max(minimum, Math.min(maximum, value));
@@ -484,7 +490,7 @@ TempoFollower.prototype.setPhaseEnabled = function(value) {
 TempoFollower.prototype.setMaster = function(value) {
     if (!isFinite(value) || value < 20 || value > 999) return;
     this.masterBpm = value;
-    if (this.previousWrite !== null && Math.abs(value - this.previousWrite) < 0.075) {
+    if (this.previousWrite !== null && Math.abs(value - this.previousWrite) < TEMPO_MATCH) {
         this.previousWrite = null;
     }
 };
@@ -509,11 +515,11 @@ TempoFollower.prototype.clearPhase = function(restore) {
     // Avoid overwriting a tempo supplied by another authority or a manual change.
     if (restore && this.enabled && !this.nativeActive && this.locked !== null && this.masterBpm !== null
         && Math.abs(this.commandedCorrection) >= 0.05 && this.lastCommand !== null) {
-        var base = Math.round(this.locked * 10) / 10;
-        var ownTempo = Math.abs(this.masterBpm - this.lastCommand) < 0.22;
+        var base = roundTempo(this.locked);
+        var ownTempo = Math.abs(this.masterBpm - this.lastCommand) < TEMPO_MATCH;
         var pendingTempo = this.previousWrite !== null && this.masterBeforeCommand !== null
-            && Math.abs(this.masterBpm - this.masterBeforeCommand) < 0.22;
-        if ((ownTempo || pendingTempo) && (Math.abs(this.masterBpm - base) >= 0.075 || this.previousWrite !== null)) {
+            && Math.abs(this.masterBpm - this.masterBeforeCommand) < TEMPO_MATCH;
+        if ((ownTempo || pendingTempo) && (Math.abs(this.masterBpm - base) >= TEMPO_MATCH || this.previousWrite !== null)) {
             this.sendTempo(base, 0);
         }
     }
@@ -533,9 +539,9 @@ TempoFollower.prototype.reacquire = function() {
 
 TempoFollower.prototype.write = function() {
     if (!this.enabled || !this.deviceActive || this.nativeActive || !this.fresh || this.locked === null || this.masterBpm === null) return;
-    var bpm = Math.round((this.locked + this.phase.correction) * 10) / 10;
-    if (Math.abs(bpm - this.masterBpm) < 0.075) return;
-    if (this.previousWrite !== null && Math.abs(bpm - this.previousWrite) < 0.075) {
+    var bpm = roundTempo(this.locked + this.phase.correction);
+    if (Math.abs(bpm - this.masterBpm) < TEMPO_MATCH) return;
+    if (this.previousWrite !== null && Math.abs(bpm - this.previousWrite) < TEMPO_MATCH) {
         // An external tempo authority may be overriding the last write. Do not
         // repeatedly fight it at the same target tempo.
         return;
@@ -584,7 +590,7 @@ TempoFollower.prototype.update = function(result, phaseResult) {
             this.pending = 1;
         }
         this.fresh = false;
-        this.status = "Confirming " + bpm.toFixed(1) + " BPM";
+        this.status = "Confirming " + bpm.toFixed(TEMPO_DECIMALS) + " BPM";
         var required = this.locked !== null && Math.abs(bpm - this.locked) > 6 ? CONFIRMATIONS + 2 : CONFIRMATIONS;
         if (this.pending >= required) {
             this.locked = this.candidate;
@@ -626,14 +632,14 @@ var calibrationMessage = "";
 var follower = new TempoFollower(function(bpm) { outlet(0, bpm); });
 
 function showDetected() {
-    var text = follower.locked !== null && follower.fresh ? follower.locked.toFixed(1) + " BPM"
-        : latestResult && latestResult.confident ? latestResult.bpm.toFixed(1) + " BPM ?"
-        : follower.locked !== null ? follower.locked.toFixed(1) + " BPM (hold)" : "Waiting for BPM";
+    var text = follower.locked !== null && follower.fresh ? follower.locked.toFixed(TEMPO_DECIMALS) + " BPM"
+        : latestResult && latestResult.confident ? latestResult.bpm.toFixed(TEMPO_DECIMALS) + " BPM ?"
+        : follower.locked !== null ? follower.locked.toFixed(TEMPO_DECIMALS) + " BPM (hold)" : "Waiting for BPM";
     if (text !== lastDetected) { outlet(1, "set", text); lastDetected = text; }
 }
 
 function showMaster() {
-    var text = follower.masterBpm === null ? "Live: -- BPM" : "Live: " + follower.masterBpm.toFixed(1) + " BPM";
+    var text = follower.masterBpm === null ? "Live: -- BPM" : "Live: " + follower.masterBpm.toFixed(TEMPO_DECIMALS) + " BPM";
     if (text !== lastMaster) { outlet(2, "set", text); lastMaster = text; }
 }
 
@@ -658,7 +664,7 @@ function showPhase() {
     var nudge = !follower.deviceActive ? "Device off" : !follower.phaseEnabled ? "Phase Sync off" : !follower.enabled ? "Enable Follow to sync" :
         follower.nativeActive ? "Disable Live's Follow" : !follower.playing ? "Transport stopped" :
         !reading || !follower.fresh ? "Waiting for stable beats" :
-        Math.abs(follower.phase.correction) >= 0.05 ? "Nudge " + (follower.phase.correction > 0 ? "+" : "") + follower.phase.correction.toFixed(1) + " BPM" :
+        Math.abs(follower.phase.correction) >= 0.05 ? "Nudge " + (follower.phase.correction > 0 ? "+" : "") + follower.phase.correction.toFixed(TEMPO_DECIMALS) + " BPM" :
         Math.abs(reading.error) <= PHASE_DEADBAND ? "Aligned" : "Waiting to nudge";
     if (calibration || calibrationMessage) {
         text = calibration ? "Measuring return..." : "Calibration";
